@@ -1,0 +1,533 @@
+//! In-memory projection of contract events into sessions.
+//!
+//! Rules (see plan "Review corrections"):
+//! * Dedup on `event_id`; order on producer timestamp. A stale event never overwrites a newer
+//!   value — each field remembers the timestamp it was set at.
+//! * `PlanSnapshot` replaces the plan wholesale (if newer); `TaskUpsert` edits one task.
+//! * Session identity = provider + session_id. WO association is a separate, derived record,
+//!   so reassignment never changes identity.
+//! * No progress is inferred: task status is only ever what the agent reported.
+
+use crate::backlog::{find_wo_ids, WoKey};
+use crate::event::{Event, Kind, Provider, TaskStatus};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::Path;
+
+const DEDUP_WINDOW: usize = 20_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Task {
+    pub id: String,
+    pub label: Option<String>,
+    pub status: TaskStatus,
+    pub ts_status: u64,
+    pub ts_label: u64,
+    /// Sort key: numeric task id when available, else first-seen time.
+    pub order: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LastSignal {
+    Started,
+    /// Prompt, tool activity or plan change — the agent is doing something.
+    Working,
+    /// `Stop`: a turn ended; the agent is waiting for the user.
+    TurnEnded,
+    /// Permission prompt / notification.
+    WaitingInput,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanMode {
+    None,
+    Incremental,
+    Snapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub provider: Provider,
+    pub session_id: String,
+    pub cwd: Option<String>,
+    /// Canonical repository root (git root of cwd), resolved once.
+    pub repo: Option<String>,
+    pub wo_env: Option<String>,
+    /// First WO id discovered from the plan; later different ids raise a conflict, never a switch.
+    pub discovered: Option<String>,
+    pub discovery_conflict: Option<String>,
+    /// Manual association: Some(Some(key)) assigned, Some(None) explicitly unassigned.
+    pub manual: Option<Option<String>>,
+    pub ts_manual: u64,
+    pub plan_mode: PlanMode,
+    pub tasks: Vec<Task>,
+    pub ts_snapshot: u64,
+    pub first_ts: u64,
+    pub last_ts: u64,
+    pub last_signal: LastSignal,
+    pub ts_signal: u64,
+    pub last_tool: Option<String>,
+    pub ended: Option<(u64, Option<String>)>,
+}
+
+impl Session {
+    fn new(provider: Provider, session_id: String, ts: u64) -> Self {
+        Session {
+            provider,
+            session_id,
+            cwd: None,
+            repo: None,
+            wo_env: None,
+            discovered: None,
+            discovery_conflict: None,
+            manual: None,
+            ts_manual: 0,
+            plan_mode: PlanMode::None,
+            tasks: Vec::new(),
+            ts_snapshot: 0,
+            first_ts: ts,
+            last_ts: ts,
+            last_signal: LastSignal::Started,
+            ts_signal: 0,
+            last_tool: None,
+            ended: None,
+        }
+    }
+
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.provider.as_str(), self.session_id)
+    }
+
+    pub fn visible_tasks(&self) -> impl Iterator<Item = &Task> {
+        self.tasks.iter().filter(|t| t.status != TaskStatus::Deleted)
+    }
+
+    fn signal(&mut self, ts: u64, s: LastSignal) {
+        if ts >= self.ts_signal {
+            self.ts_signal = ts;
+            self.last_signal = s;
+        }
+    }
+
+    /// Re-check WO ids named by the first plan item.
+    fn rediscover(&mut self) {
+        let Some(first) = self.visible_tasks().next() else { return };
+        let ids = first.label.as_deref().map(find_wo_ids).unwrap_or_default();
+        match (&self.discovered, ids.len()) {
+            (None, 1) => self.discovered = Some(ids[0].clone()),
+            (None, n) if n > 1 => {
+                self.discovery_conflict = Some(format!("first plan item names several work orders: {}", ids.join(", ")))
+            }
+            (Some(d), n) if n >= 1 && !ids.iter().any(|i| i == d) => {
+                self.discovery_conflict =
+                    Some(format!("plan was associated with {d} but now names {}", ids.join(", ")))
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Walk up from `cwd` to the nearest directory containing `.git`; fall back to `cwd`.
+pub fn repo_root(cwd: &str) -> String {
+    let start = std::fs::canonicalize(cwd).unwrap_or_else(|_| Path::new(cwd).to_path_buf());
+    let mut p: Option<&Path> = Some(&start);
+    while let Some(d) = p {
+        if d.join(".git").exists() {
+            return d.to_string_lossy().into_owned();
+        }
+        p = d.parent();
+    }
+    start.to_string_lossy().into_owned()
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct State {
+    pub sessions: BTreeMap<String, Session>,
+    seen: HashSet<String>,
+    seen_order: VecDeque<String>,
+}
+
+impl State {
+    /// Apply one event. Returns false for duplicates.
+    pub fn apply(&mut self, e: &Event) -> bool {
+        if self.seen.contains(&e.event_id) {
+            return false;
+        }
+        self.seen.insert(e.event_id.clone());
+        self.seen_order.push_back(e.event_id.clone());
+        while self.seen_order.len() > DEDUP_WINDOW {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen.remove(&old);
+            }
+        }
+
+        let key = format!("{}:{}", e.provider.as_str(), e.session_id);
+        let s = self.sessions.entry(key).or_insert_with(|| Session::new(e.provider, e.session_id.clone(), e.ts_us));
+        let ts = e.ts_us;
+        let is_admin = matches!(e.kind, Kind::Assign { .. });
+
+        if !is_admin {
+            s.first_ts = s.first_ts.min(ts);
+            s.last_ts = s.last_ts.max(ts);
+            if s.cwd.is_none() {
+                if let Some(c) = &e.cwd {
+                    s.cwd = Some(c.clone());
+                    s.repo = Some(repo_root(c));
+                }
+            }
+            if e.wo_env.is_some() && s.wo_env.is_none() {
+                s.wo_env = e.wo_env.clone();
+            }
+            // Any newer agent event after an end means the session was resumed.
+            if let Some((end_ts, _)) = s.ended {
+                if ts > end_ts {
+                    s.ended = None;
+                }
+            }
+        }
+
+        match &e.kind {
+            Kind::SessionStart => s.signal(ts, LastSignal::Started),
+            Kind::PromptSubmit => s.signal(ts, LastSignal::Working),
+            Kind::Activity { tool } => {
+                s.signal(ts, LastSignal::Working);
+                if ts >= s.ts_signal {
+                    s.last_tool = Some(tool.clone());
+                }
+            }
+            Kind::WaitingInput => s.signal(ts, LastSignal::WaitingInput),
+            Kind::Stop => s.signal(ts, LastSignal::TurnEnded),
+            Kind::SessionEnd { reason } => {
+                if s.ended.as_ref().is_none_or(|(t, _)| ts > *t) && ts >= s.last_ts {
+                    s.ended = Some((ts, reason.clone()));
+                }
+            }
+            Kind::Assign { wo } => {
+                if ts >= s.ts_manual {
+                    s.ts_manual = ts;
+                    s.manual = Some(wo.clone());
+                }
+            }
+            Kind::PlanSnapshot { steps } => {
+                s.signal(ts, LastSignal::Working);
+                if ts > s.ts_snapshot {
+                    s.ts_snapshot = ts;
+                    s.plan_mode = PlanMode::Snapshot;
+                    s.tasks = steps
+                        .iter()
+                        .enumerate()
+                        .map(|(i, st)| Task {
+                            id: format!("step-{}", i + 1),
+                            label: Some(st.label.clone()),
+                            status: st.status,
+                            ts_status: ts,
+                            ts_label: ts,
+                            order: i as u64,
+                        })
+                        .collect();
+                    s.rediscover();
+                }
+            }
+            Kind::TaskUpsert { task_id, subject, status } => {
+                s.signal(ts, LastSignal::Working);
+                if s.plan_mode == PlanMode::Snapshot && ts > s.ts_snapshot {
+                    // The agent switched to incremental reporting; start a fresh plan.
+                    s.tasks.clear();
+                }
+                if s.plan_mode != PlanMode::Snapshot || ts > s.ts_snapshot {
+                    s.plan_mode = PlanMode::Incremental;
+                    let idx = match s.tasks.iter().position(|t| &t.id == task_id) {
+                        Some(i) => i,
+                        None => {
+                            let order = task_id.parse::<u64>().unwrap_or(1_000_000 + ts);
+                            s.tasks.push(Task {
+                                id: task_id.clone(),
+                                label: None,
+                                status: TaskStatus::Pending,
+                                ts_status: 0,
+                                ts_label: 0,
+                                order,
+                            });
+                            s.tasks.sort_by_key(|t| t.order);
+                            s.tasks.iter().position(|t| &t.id == task_id).unwrap()
+                        }
+                    };
+                    let t = &mut s.tasks[idx];
+                    if let Some(st) = status {
+                        // A create (Pending) arriving late must not undo a newer status.
+                        if ts > t.ts_status {
+                            t.status = *st;
+                            t.ts_status = ts;
+                        }
+                    }
+                    if let Some(sub) = subject {
+                        if ts > t.ts_label || t.label.is_none() {
+                            t.label = Some(sub.clone());
+                            t.ts_label = ts;
+                        }
+                    }
+                    s.rediscover();
+                }
+            }
+        }
+        true
+    }
+
+    /// Drop sessions with no events for `max_age_us`.
+    pub fn prune(&mut self, now_us: u64, max_age_us: u64) {
+        self.sessions.retain(|_, s| now_us.saturating_sub(s.last_ts.max(s.ts_manual)) <= max_age_us);
+    }
+}
+
+// ----- Association -----------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Association {
+    Assigned { wo: String, source: &'static str },
+    Unassigned { reason: String },
+}
+
+/// The active work orders known for one repository.
+pub trait WoIndex {
+    fn active_in_repo(&self, repo: &str) -> Vec<WoKey>;
+    fn exists(&self, key: &WoKey) -> bool;
+}
+
+/// Resolve a WO reference ("WO-A3" or "BASELINE/WO-A3") within a repo.
+fn resolve(idx: &dyn WoIndex, repo: &str, reference: &str) -> Result<WoKey, String> {
+    let r = reference.trim();
+    let (init, id) = match r.rsplit_once('/') {
+        Some((i, w)) => (Some(i.trim()), w.trim()),
+        None => (None, r),
+    };
+    let id_norm = crate::backlog::wo_id_at(&id.to_ascii_uppercase()).unwrap_or_else(|| id.to_ascii_uppercase());
+    let hits: Vec<WoKey> = idx
+        .active_in_repo(repo)
+        .into_iter()
+        .filter(|k| k.wo == id_norm && init.is_none_or(|i| k.initiative.eq_ignore_ascii_case(i)))
+        .collect();
+    match hits.len() {
+        1 => Ok(hits.into_iter().next().unwrap()),
+        0 => Err(format!("{r} is not an active work order in this repository")),
+        _ => Err(format!(
+            "{r} is ambiguous (initiatives: {}); use INITIATIVE/{id_norm}",
+            hits.iter().map(|k| k.initiative.as_str()).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// Explicit env → plan discovery → unassigned. Manual assignment overrides all. Never guesses.
+pub fn associate(s: &Session, idx: &dyn WoIndex) -> (Association, Option<String>) {
+    let mut conflict = s.discovery_conflict.clone();
+    if let Some(manual) = &s.manual {
+        return match manual {
+            Some(k) => match WoKey::parse(k).filter(|k| idx.exists(k)) {
+                Some(key) => (Association::Assigned { wo: key.as_string(), source: "manual" }, None),
+                None => (Association::Unassigned { reason: "manually assigned work order is no longer active".into() }, None),
+            },
+            None => (Association::Unassigned { reason: "manually unassigned".into() }, None),
+        };
+    }
+    let Some(repo) = &s.repo else {
+        return (Association::Unassigned { reason: "no working directory reported yet".into() }, conflict);
+    };
+    if let Some(env) = &s.wo_env {
+        if let Some(d) = &s.discovered {
+            let env_id = env.rsplit('/').next().unwrap_or(env).trim().to_ascii_uppercase();
+            if !env_id.eq_ignore_ascii_case(d) {
+                conflict = Some(format!("WFL_WORK_ORDER={env} but the plan names {d}"));
+            }
+        }
+        return match resolve(idx, repo, env) {
+            Ok(k) => (Association::Assigned { wo: k.as_string(), source: "env" }, conflict),
+            Err(reason) => (Association::Unassigned { reason: format!("WFL_WORK_ORDER: {reason}") }, conflict),
+        };
+    }
+    if let Some(d) = &s.discovered {
+        // A later, different id is reported as a conflict; the original association is kept.
+        return match resolve(idx, repo, d) {
+            Ok(k) => (Association::Assigned { wo: k.as_string(), source: "plan" }, conflict),
+            Err(reason) => (Association::Unassigned { reason: format!("plan: {reason}") }, conflict),
+        };
+    }
+    (Association::Unassigned { reason: "no WFL_WORK_ORDER and no work-order id in the plan".into() }, conflict)
+}
+
+// ----- Liveness --------------------------------------------------------------------------
+
+pub const IDLE_AFTER_US: u64 = 5 * 60 * 1_000_000;
+pub const DISCONNECTED_AFTER_US: u64 = 30 * 60 * 1_000_000;
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Liveness {
+    /// Recent activity observed.
+    Working,
+    /// Turn ended (`Stop`); waiting for the user.
+    WaitingUser,
+    /// Agent asked for permission / input.
+    WaitingInput,
+    /// Was working, but no events for a while. Not a failure.
+    Quiet,
+    /// No events for a long time; state is unknown.
+    Disconnected,
+    /// `SessionEnd` received.
+    Ended,
+}
+
+pub fn liveness(s: &Session, now_us: u64) -> Liveness {
+    if s.ended.is_some() {
+        return Liveness::Ended;
+    }
+    let silent = now_us.saturating_sub(s.last_ts);
+    if silent > DISCONNECTED_AFTER_US {
+        return Liveness::Disconnected;
+    }
+    match s.last_signal {
+        LastSignal::TurnEnded => Liveness::WaitingUser,
+        LastSignal::WaitingInput => Liveness::WaitingInput,
+        LastSignal::Started | LastSignal::Working if silent > IDLE_AFTER_US => Liveness::Quiet,
+        _ => Liveness::Working,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{PlanStep, CONTRACT_VERSION};
+
+    fn ev(id: &str, ts: u64, kind: Kind) -> Event {
+        Event {
+            v: CONTRACT_VERSION,
+            event_id: id.into(),
+            ts_us: ts,
+            provider: Provider::Claude,
+            session_id: "s1".into(),
+            cwd: Some("/tmp".into()),
+            wo_env: None,
+            kind,
+        }
+    }
+    fn up(id: &str, ts: u64, task: &str, subject: Option<&str>, st: Option<TaskStatus>) -> Event {
+        ev(id, ts, Kind::TaskUpsert { task_id: task.into(), subject: subject.map(Into::into), status: st })
+    }
+    fn sess(st: &State) -> &Session {
+        st.sessions.get("claude:s1").unwrap()
+    }
+
+    #[test]
+    fn dedup() {
+        let mut st = State::default();
+        assert!(st.apply(&ev("a", 1, Kind::SessionStart)));
+        assert!(!st.apply(&ev("a", 1, Kind::SessionStart)));
+    }
+
+    #[test]
+    fn late_create_does_not_regress_completed() {
+        let mut st = State::default();
+        st.apply(&up("u2", 30, "1", None, Some(TaskStatus::Completed)));
+        st.apply(&up("u1", 20, "1", None, Some(TaskStatus::InProgress)));
+        st.apply(&up("c1", 10, "1", Some("Create a.txt"), Some(TaskStatus::Pending)));
+        let t = &sess(&st).tasks[0];
+        assert_eq!(t.status, TaskStatus::Completed);
+        assert_eq!(t.label.as_deref(), Some("Create a.txt"));
+    }
+
+    #[test]
+    fn revisit_and_insert_are_supported() {
+        let mut st = State::default();
+        st.apply(&up("a", 1, "1", Some("A"), Some(TaskStatus::Pending)));
+        st.apply(&up("b", 2, "3", Some("C"), Some(TaskStatus::Pending)));
+        st.apply(&up("c", 3, "1", None, Some(TaskStatus::Completed)));
+        st.apply(&up("d", 4, "2", Some("B (inserted)"), Some(TaskStatus::Pending)));
+        st.apply(&up("e", 5, "1", None, Some(TaskStatus::InProgress))); // revisit
+        let labels: Vec<_> = sess(&st).tasks.iter().map(|t| t.label.clone().unwrap()).collect();
+        assert_eq!(labels, vec!["A", "B (inserted)", "C"]);
+        assert_eq!(sess(&st).tasks[0].status, TaskStatus::InProgress);
+    }
+
+    #[test]
+    fn stale_snapshot_ignored() {
+        let mut st = State::default();
+        let snap = |id: &str, ts, n: usize| {
+            ev(id, ts, Kind::PlanSnapshot {
+                steps: (0..n).map(|i| PlanStep { label: format!("s{i}"), status: TaskStatus::Pending }).collect(),
+            })
+        };
+        st.apply(&snap("new", 20, 3));
+        st.apply(&snap("old", 10, 5));
+        assert_eq!(sess(&st).tasks.len(), 3);
+    }
+
+    #[test]
+    fn stop_is_not_end_and_silence_is_not_failure() {
+        let mut st = State::default();
+        st.apply(&ev("a", 1_000, Kind::SessionStart));
+        st.apply(&ev("b", 2_000, Kind::Stop));
+        assert_eq!(liveness(sess(&st), 3_000), Liveness::WaitingUser);
+        assert_eq!(liveness(sess(&st), 2_000 + DISCONNECTED_AFTER_US + 1), Liveness::Disconnected);
+        st.apply(&ev("c", 4_000, Kind::SessionEnd { reason: None }));
+        assert_eq!(liveness(sess(&st), 5_000), Liveness::Ended);
+        st.apply(&ev("d", 6_000, Kind::SessionStart)); // resumed
+        assert_ne!(liveness(sess(&st), 6_500), Liveness::Ended);
+    }
+
+    #[test]
+    fn late_session_end_does_not_end_newer_activity() {
+        let mut st = State::default();
+        st.apply(&ev("b", 2_000, Kind::PromptSubmit));
+        st.apply(&ev("a", 1_000, Kind::SessionEnd { reason: None }));
+        assert!(sess(&st).ended.is_none());
+    }
+
+    struct Idx(Vec<WoKey>);
+    impl WoIndex for Idx {
+        fn active_in_repo(&self, repo: &str) -> Vec<WoKey> {
+            self.0.iter().filter(|k| k.repo == repo).cloned().collect()
+        }
+        fn exists(&self, key: &WoKey) -> bool {
+            self.0.contains(key)
+        }
+    }
+    fn k(init: &str, wo: &str) -> WoKey {
+        WoKey { repo: repo_root("/tmp"), initiative: init.into(), wo: wo.into() }
+    }
+
+    #[test]
+    fn association_hierarchy() {
+        let idx = Idx(vec![k("BASELINE", "WO-B1"), k("BASELINE", "WO-B2"), k("OTHER", "WO-B2")]);
+        let mut st = State::default();
+        st.apply(&up("a", 1, "1", Some("WO-B1: acquisition prep"), Some(TaskStatus::Pending)));
+        let (a, c) = associate(sess(&st), &idx);
+        assert_eq!(a, Association::Assigned { wo: k("BASELINE", "WO-B1").as_string(), source: "plan" });
+        assert!(c.is_none());
+
+        // Env wins but a contradiction is reported.
+        st.sessions.get_mut("claude:s1").unwrap().wo_env = Some("BASELINE/WO-B2".into());
+        let (a, c) = associate(sess(&st), &idx);
+        assert_eq!(a, Association::Assigned { wo: k("BASELINE", "WO-B2").as_string(), source: "env" });
+        assert!(c.unwrap().contains("WO-B1"));
+
+        // Ambiguous env → unassigned, never guessed.
+        st.sessions.get_mut("claude:s1").unwrap().wo_env = Some("WO-B2".into());
+        assert!(matches!(associate(sess(&st), &idx).0, Association::Unassigned { .. }));
+
+        // Manual override.
+        st.apply(&ev("m", 9, Kind::Assign { wo: Some(k("OTHER", "WO-B2").as_string()) }));
+        assert_eq!(associate(sess(&st), &idx).0, Association::Assigned { wo: k("OTHER", "WO-B2").as_string(), source: "manual" });
+    }
+
+    #[test]
+    fn plan_switch_is_a_conflict_not_a_reassignment() {
+        let idx = Idx(vec![k("BASELINE", "WO-B1"), k("BASELINE", "WO-B2")]);
+        let mut st = State::default();
+        st.apply(&up("a", 1, "1", Some("WO-B1 step"), Some(TaskStatus::Pending)));
+        st.apply(&up("b", 2, "1", Some("WO-B2 step"), None));
+        let (a, c) = associate(sess(&st), &idx);
+        assert_eq!(a, Association::Assigned { wo: k("BASELINE", "WO-B1").as_string(), source: "plan" });
+        assert!(c.unwrap().contains("WO-B2"));
+    }
+}

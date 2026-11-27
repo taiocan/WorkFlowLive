@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="wfl-token" content="__WFL_TOKEN__">
+<title>WorkFlow Live</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand">
+      <div class="logo" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="8" width="5" height="8" rx="1"/><rect x="10" y="8" width="5" height="8" rx="1"/><rect x="18" y="8" width="4" height="8" rx="1"/><path d="M7 12h3m5 0h3"/></svg></div>
+      <div><h1>WorkFlow Live</h1><div class="sub">Local development · execution overview</div></div>
+    </div>
+    <div class="conn" id="conn"><i></i><span>Connecting…</span></div>
+  </header>
+  <div id="projects"></div>
+  <section id="unassigned-section" hidden>
+    <div class="project"><h2>Unassigned sessions</h2><small>not linked to a work order — never guessed</small></div>
+    <div class="group" id="unassigned"></div>
+  </section>
+  <div class="footer">
+    <div class="legend">
+      <span><b class="g"></b> Agent reported complete</span>
+      <span><b class="b"></b> Agent reported in progress</span>
+      <span><b></b> Pending</span>
+      <span><b class="a"></b> Waiting for input</span>
+      <span><b class="u"></b> Unknown (session not live)</span>
+    </div>
+  </div>
+  <p class="note">Blocks show what agents reported through hooks — not verification, review or CodeOS acceptance. Backlog status is quoted from the initiative README. The moving dot marks an active phase, not percentage completion.</p>
+</main>
+</body>
+</html>

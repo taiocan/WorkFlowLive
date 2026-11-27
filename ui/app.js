@@ -1,0 +1,175 @@
+// WorkFlow Live dashboard. All agent-supplied text is rendered with textContent only.
+'use strict';
+const TOKEN = document.querySelector('meta[name="wfl-token"]').content;
+const root = document.getElementById('projects');
+const conn = document.getElementById('conn');
+let view = null;
+
+function el(tag, cls, txt) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (txt !== undefined && txt !== null) e.textContent = String(txt);
+  return e;
+}
+
+function ago(us) {
+  const s = Math.max(0, Math.round((view.now_us - us) / 1e6));
+  if (s < 60) return s + 's ago';
+  if (s < 3600) return Math.round(s / 60) + ' min ago';
+  if (s < 86400) return Math.round(s / 3600) + ' h ago';
+  return Math.round(s / 86400) + ' d ago';
+}
+
+const LIVENESS = {
+  working: ['Working', 'live'],
+  waiting_user: ['Turn ended · waiting for you', 'wait'],
+  waiting_input: ['Waiting for input', 'wait'],
+  quiet: ['No recent events', ''],
+  disconnected: ['Disconnected · state unknown', ''],
+  ended: ['Session ended', ''],
+};
+const PROVIDER = { claude: 'Claude Code', codex: 'Codex', sim: 'Simulator' };
+const BLOCK = { pending: '○ Pending', in_progress: '● Reported in progress', completed: '✓ Reported complete', unknown: '◌ Last reported active' };
+
+function sessionMeta(s, withUnassign) {
+  const m = el('div', 'sess-meta');
+  m.append(el('span', '', PROVIDER[s.provider] || s.provider), el('span', '', '·'));
+  const [label, cls] = LIVENESS[s.liveness] || [s.liveness, ''];
+  m.append(el('span', cls, label), el('span', '', '·'), el('span', '', 'last event ' + ago(s.last_seen_us)));
+  if (s.reported_complete) m.append(el('span', '', '·'), el('span', 'done', 'all tasks reported complete'));
+  if (s.assoc_source) m.append(el('span', 'chip', 'linked via ' + s.assoc_source));
+  m.append(el('span', 'chip', s.session_short));
+  if (withUnassign) {
+    const b = el('button', 'link', 'unlink');
+    b.title = 'Remove this session from the work order';
+    b.onclick = () => assign(s.key, null);
+    m.append(b);
+  }
+  return m;
+}
+
+function track(s) {
+  if (!s.blocks.length) {
+    return el('div', 'unstructured', 'Unstructured activity — no plan reported' + (s.last_tool ? ' · last tool: ' + s.last_tool : ''));
+  }
+  const t = el('div', 'track');
+  s.blocks.forEach((b, i) => {
+    if (i) t.append(el('div', 'connector'));
+    const waiting = b.status === 'in_progress' && s.liveness === 'waiting_input';
+    const step = el('div', 'step ' + b.status + (waiting ? ' waiting' : ''));
+    step.append(el('div', 'label', b.label), el('div', 'status', waiting ? '◐ Waiting for input' : BLOCK[b.status]));
+    t.append(step);
+  });
+  return t;
+}
+
+function sessionBlock(s, withUnassign) {
+  const wrap = el('div');
+  wrap.append(sessionMeta(s, withUnassign));
+  if (s.conflict) wrap.append(el('div', 'warn', '⚠ ' + s.conflict));
+  wrap.append(track(s));
+  return wrap;
+}
+
+function woRow(w) {
+  const row = el('div', 'wo' + (w.sessions.length ? '' : ' quiet'));
+  const info = el('div');
+  info.append(el('div', 'woid', w.id), el('div', 'woname', w.title || w.id));
+  const meta = el('div', 'meta');
+  meta.append(el('span', 'chip', 'Backlog: ' + (w.backlog_status || 'no status')));
+  info.append(meta);
+  if (w.discrepancy) info.append(el('div', 'warn', '⚠ ' + w.discrepancy));
+  row.append(info);
+  const right = el('div', 'sessions');
+  if (w.sessions.length) w.sessions.forEach(s => right.append(sessionBlock(s, true)));
+  else right.append(el('div', 'empty', w.terminal ? '' : 'No observed agent session'));
+  row.append(right);
+  return row;
+}
+
+function render() {
+  root.replaceChildren();
+  if (!view.projects.length) {
+    root.append(el('div', 'placeholder', 'No active initiatives found in the monitored backlogs.'));
+  }
+  for (const p of view.projects) {
+    const sec = el('section');
+    const live = p.initiatives.flatMap(i => i.work_orders).flatMap(w => w.sessions).filter(s => s.liveness === 'working').length;
+    const title = el('div', 'project');
+    title.append(el('h2', '', p.name), el('small', '', live + ' working'));
+    sec.append(title);
+    for (const i of p.initiatives) {
+      sec.append(el('div', 'init', i.id));
+      const g = el('div', 'group');
+      i.work_orders.forEach(w => g.append(woRow(w)));
+      sec.append(g);
+    }
+    root.append(sec);
+  }
+  const us = document.getElementById('unassigned-section');
+  const box = document.getElementById('unassigned');
+  box.replaceChildren();
+  us.hidden = !view.unassigned.length;
+  for (const s of view.unassigned) {
+    const row = el('div', 'wo');
+    const info = el('div');
+    info.append(el('div', 'woid', 'UNASSIGNED'), el('div', 'woname', s.repo || 'unknown directory'));
+    info.append(el('div', 'warn', s.unassigned_reason || ''));
+    const right = el('div', 'sessions');
+    right.append(sessionBlock(s, false));
+    const a = el('div', 'assign');
+    const sel = el('select');
+    sel.append(el('option', '', 'Assign to work order…'));
+    sel.firstChild.value = '';
+    for (const o of view.assign_options) {
+      const opt = el('option', '', o.label);
+      opt.value = o.key;
+      sel.append(opt);
+    }
+    const btn = el('button', '', 'Assign');
+    btn.onclick = () => { if (sel.value) assign(s.key, sel.value); };
+    a.append(sel, btn);
+    right.append(a);
+    row.append(info, right);
+    box.append(row);
+  }
+}
+
+async function assign(session, wo) {
+  const r = await fetch('/assign', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
+    body: JSON.stringify({ session, wo }),
+  });
+  if (!r.ok) alert('Assignment failed: ' + (await r.text()));
+  refresh();
+}
+
+function setConn(ok, text) {
+  conn.className = 'conn ' + (ok ? 'ok' : 'bad');
+  conn.querySelector('span').textContent = text;
+}
+
+let pending = null;
+async function refresh() {
+  try {
+    const r = await fetch('/state', { cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    view = await r.json();
+    render();
+    setConn(true, 'Live');
+  } catch (e) {
+    setConn(false, 'Collector unreachable');
+  }
+}
+function soon() {
+  if (pending) return;
+  pending = setTimeout(() => { pending = null; refresh(); }, 150);
+}
+
+const es = new EventSource('/stream');
+es.addEventListener('changed', soon);
+es.onopen = soon;
+es.onerror = () => setConn(false, 'Reconnecting…');
+setInterval(refresh, 30000); // ages and liveness move even without events
+refresh();

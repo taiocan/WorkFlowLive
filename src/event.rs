@@ -1,0 +1,247 @@
+//! Event contract v1 — the only shape that crosses from adapters to the collector.
+//!
+//! Derived from the WO-00 spike (docs/WO-00-spike-findings.md):
+//! * Claude reports plans incrementally (`TaskUpsert`, stable task ids).
+//! * Codex reports plans as full snapshots without ids (`PlanSnapshot`).
+//! * `Stop` ends a turn, not a session. `SessionEnd` may never arrive.
+//!
+//! Events carry minimal metadata only: never prompts, tool inputs/outputs or transcripts.
+
+use serde::{Deserialize, Serialize};
+
+pub const CONTRACT_VERSION: u32 = 1;
+/// Max length of any agent-supplied label we keep.
+pub const MAX_LABEL: usize = 140;
+pub const MAX_TASKS: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Claude,
+    Codex,
+    Sim,
+}
+
+impl Provider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::Claude => "claude",
+            Provider::Codex => "codex",
+            Provider::Sim => "sim",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Provider> {
+        match s {
+            "claude" => Some(Provider::Claude),
+            "codex" => Some(Provider::Codex),
+            "sim" => Some(Provider::Sim),
+            _ => None,
+        }
+    }
+}
+
+/// Agent-reported task status. Never derived from anything other than the agent's own report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Pending,
+    InProgress,
+    /// The agent *reported* completion. Not verification, not acceptance.
+    Completed,
+    /// Removed from the plan by the agent.
+    Deleted,
+}
+
+impl TaskStatus {
+    pub fn parse(s: &str) -> Option<TaskStatus> {
+        match s.trim().to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
+            "pending" | "todo" | "not_started" => Some(TaskStatus::Pending),
+            "in_progress" | "active" | "running" | "doing" => Some(TaskStatus::InProgress),
+            "completed" | "complete" | "done" => Some(TaskStatus::Completed),
+            "deleted" | "removed" | "cancelled" | "canceled" => Some(TaskStatus::Deleted),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub label: String,
+    pub status: TaskStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Kind {
+    SessionStart,
+    /// The user submitted a prompt (content is never captured).
+    PromptSubmit,
+    /// Incremental task change (Claude `TaskCreate`/`TaskUpdate`/`TaskCreated`/`TaskCompleted`).
+    TaskUpsert {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<TaskStatus>,
+    },
+    /// Full plan replacement (Codex `update_plan`, Claude `TodoWrite`).
+    PlanSnapshot { steps: Vec<PlanStep> },
+    /// Observed tool activity (tool name only).
+    Activity { tool: String },
+    /// The agent is waiting on the user (permission prompt, idle notification).
+    WaitingInput,
+    /// A turn ended. The session is NOT complete.
+    Stop,
+    SessionEnd {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Manual association made in the dashboard. `wo` is a `WoKey::as_string`, or None to clear.
+    Assign {
+        #[serde(default)]
+        wo: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub v: u32,
+    /// Globally unique; duplicates are dropped.
+    pub event_id: String,
+    /// Producer-side timestamp, microseconds since the Unix epoch. Orders events within a session.
+    pub ts_us: u64,
+    pub provider: Provider,
+    pub session_id: String,
+    /// Working directory the agent reported (canonicalized by the hook when possible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// `WFL_WORK_ORDER` at hook time, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wo_env: Option<String>,
+    #[serde(flatten)]
+    pub kind: Kind,
+}
+
+/// Truncate to MAX_LABEL chars, strip control characters, collapse whitespace.
+pub fn clean_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(MAX_LABEL * 4));
+    let mut last_space = false;
+    for c in s.chars() {
+        let c = if c.is_control() || c.is_whitespace() { ' ' } else { c };
+        if c == ' ' {
+            if last_space || out.is_empty() {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        out.push(c);
+        if out.chars().count() >= MAX_LABEL {
+            out.push('…');
+            break;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Ids we accept from agents or the network: short, printable, no path tricks.
+pub fn valid_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+}
+
+impl Event {
+    /// Validate and sanitize an event received over the network.
+    pub fn sanitize(mut self) -> Result<Event, &'static str> {
+        if self.v != CONTRACT_VERSION {
+            return Err("unsupported contract version");
+        }
+        if !valid_id(&self.event_id) || self.event_id.len() > 128 {
+            return Err("bad event_id");
+        }
+        if !valid_id(&self.session_id) {
+            return Err("bad session_id");
+        }
+        if let Some(c) = &self.cwd {
+            if c.len() > 4096 || !c.starts_with('/') {
+                return Err("bad cwd");
+            }
+        }
+        if let Some(w) = &self.wo_env {
+            let w = w.trim();
+            self.wo_env = if w.is_empty() { None } else { Some(clean_label(w)) };
+        }
+        match &mut self.kind {
+            Kind::TaskUpsert { task_id, subject, .. } => {
+                if !valid_id(task_id) {
+                    return Err("bad task_id");
+                }
+                if let Some(s) = subject {
+                    *s = clean_label(s);
+                }
+            }
+            Kind::PlanSnapshot { steps } => {
+                if steps.len() > MAX_TASKS {
+                    return Err("too many steps");
+                }
+                for s in steps.iter_mut() {
+                    s.label = clean_label(&s.label);
+                }
+            }
+            Kind::Activity { tool } => {
+                *tool = clean_label(tool);
+            }
+            Kind::SessionEnd { reason } => {
+                if let Some(r) = reason {
+                    *r = clean_label(r);
+                }
+            }
+            Kind::Assign { wo } => {
+                if let Some(w) = wo {
+                    if w.len() > 4096 {
+                        return Err("bad wo");
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_flattened_kind() {
+        let e = Event {
+            v: 1,
+            event_id: "claude:s1:toolu_1".into(),
+            ts_us: 5,
+            provider: Provider::Claude,
+            session_id: "s1".into(),
+            cwd: Some("/tmp/x".into()),
+            wo_env: None,
+            kind: Kind::TaskUpsert { task_id: "1".into(), subject: Some("A".into()), status: None },
+        };
+        let s = serde_json::to_string(&e).unwrap();
+        assert!(s.contains("\"kind\":\"task_upsert\""));
+        assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), e);
+    }
+
+    #[test]
+    fn labels_are_cleaned_and_bounded() {
+        assert_eq!(clean_label("  a\n\tb  "), "a b");
+        assert!(clean_label(&"x".repeat(500)).chars().count() <= MAX_LABEL + 1);
+    }
+
+    #[test]
+    fn rejects_bad_ids() {
+        assert!(!valid_id("../etc"));
+        assert!(!valid_id(""));
+        assert!(valid_id("01a21d3d-3705-7542-a9a7-8695cb1884e8"));
+    }
+}

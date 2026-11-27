@@ -1,0 +1,31 @@
+[package]
+name = "workflowlive"
+version = "0.1.0"
+edition = "2021"
+description = "Local, passive observability dashboard for agent work-order execution"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "workflowlive"
+path = "src/main.rs"
+
+[[bin]]
+name = "wfl-hook"
+path = "src/bin/wfl-hook.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "signal"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

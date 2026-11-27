@@ -1,0 +1,14 @@
+# build output
+/target
+# runtime data (never commit): event log, checkpoint, ingestion token
+*.jsonl
+state.json
+state.json.tmp
+token
+token.tmp
+# local agent/editor configuration and installer backups
+.claude/settings.local.json
+*.wfl-backup
+.env
+.env.*
+.vscode/
