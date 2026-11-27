@@ -29,7 +29,7 @@ const LIVENESS = {
   ended: ['Session ended', ''],
 };
 const PROVIDER = { claude: 'Claude Code', codex: 'Codex', sim: 'Simulator' };
-const BLOCK = { pending: '○ Pending', in_progress: '● Reported in progress', completed: '✓ Reported complete', unknown: '◌ Last reported active' };
+const BLOCK = { pending: '○ Pending', in_progress: '● Reported in progress', completed: '✓ Reported complete', blocked: '◐ Reported blocked', unknown: '◌ Last known state (session not live)' };
 
 function sessionMeta(s, withUnassign) {
   const m = el('div', 'sess-meta');

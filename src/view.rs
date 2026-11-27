@@ -28,7 +28,7 @@ impl WoIndex for Backlog<'_> {
 #[derive(Serialize)]
 pub struct BlockView {
     pub label: String,
-    /// pending | in_progress | completed | unknown (last reported active, session no longer live)
+    /// pending | in_progress | completed | blocked | unknown (last reported active/blocked, session no longer live)
     pub status: &'static str,
 }
 
@@ -100,6 +100,8 @@ fn session_view(s: &Session, assoc: &Association, conflict: Option<String>, now:
                 TaskStatus::InProgress if stale => "unknown",
                 TaskStatus::InProgress => "in_progress",
                 TaskStatus::Completed => "completed",
+                TaskStatus::Blocked if stale => "unknown",
+                TaskStatus::Blocked => "blocked",
                 TaskStatus::Deleted => "pending",
             },
         })

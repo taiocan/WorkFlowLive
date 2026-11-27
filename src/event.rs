@@ -50,6 +50,8 @@ pub enum TaskStatus {
     Completed,
     /// Removed from the plan by the agent.
     Deleted,
+    /// The agent reported the step as blocked / waiting (progress convention).
+    Blocked,
 }
 
 impl TaskStatus {
@@ -59,6 +61,7 @@ impl TaskStatus {
             "in_progress" | "active" | "running" | "doing" => Some(TaskStatus::InProgress),
             "completed" | "complete" | "done" => Some(TaskStatus::Completed),
             "deleted" | "removed" | "cancelled" | "canceled" => Some(TaskStatus::Deleted),
+            "blocked" => Some(TaskStatus::Blocked),
             _ => None,
         }
     }
@@ -86,6 +89,13 @@ pub enum Kind {
     },
     /// Full plan replacement (Codex `update_plan`, Claude `TodoWrite`).
     PlanSnapshot { steps: Vec<PlanStep> },
+    /// `wfl progress` convention: declare steps (added if missing) and/or report step statuses.
+    Progress {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        declare: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reports: Vec<PlanStep>,
+    },
     /// Observed tool activity (tool name only).
     Activity { tool: String },
     /// The agent is waiting on the user (permission prompt, idle notification).
@@ -118,6 +128,12 @@ pub struct Event {
     /// `WFL_WORK_ORDER` at hook time, if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wo_env: Option<String>,
+    /// PID of the agent process (`claude`/`codex`) that ran the hook, when it could be identified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_pid: Option<u32>,
+    /// That process's start time (clock ticks since boot), so a reused PID is never mistaken for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_start: Option<u64>,
     #[serde(flatten)]
     pub kind: Kind,
 }
@@ -190,6 +206,19 @@ impl Event {
                     s.label = clean_label(&s.label);
                 }
             }
+            Kind::Progress { declare, reports } => {
+                if declare.len() + reports.len() > MAX_TASKS {
+                    return Err("too many steps");
+                }
+                for d in declare.iter_mut() {
+                    *d = clean_label(d);
+                }
+                declare.retain(|d| !d.is_empty());
+                for r in reports.iter_mut() {
+                    r.label = clean_label(&r.label);
+                }
+                reports.retain(|r| !r.label.is_empty());
+            }
             Kind::Activity { tool } => {
                 *tool = clean_label(tool);
             }
@@ -225,6 +254,8 @@ mod tests {
             session_id: "s1".into(),
             cwd: Some("/tmp/x".into()),
             wo_env: None,
+            agent_pid: None,
+            agent_start: None,
             kind: Kind::TaskUpsert { task_id: "1".into(), subject: Some("A".into()), status: None },
         };
         let s = serde_json::to_string(&e).unwrap();

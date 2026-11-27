@@ -10,11 +10,13 @@
 
 use crate::backlog::{find_wo_ids, WoKey};
 use crate::event::{Event, Kind, Provider, TaskStatus};
+use crate::progress::step_id;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 
 const DEDUP_WINDOW: usize = 20_000;
+pub const MAX_SESSIONS: usize = 2_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Task {
@@ -70,6 +72,11 @@ pub struct Session {
     pub ts_signal: u64,
     pub last_tool: Option<String>,
     pub ended: Option<(u64, Option<String>)>,
+    /// Agent process (pid, start time) last reported by the hook, and when.
+    #[serde(default)]
+    pub agent: Option<(u32, u64)>,
+    #[serde(default)]
+    pub ts_agent: u64,
 }
 
 impl Session {
@@ -93,6 +100,8 @@ impl Session {
             ts_signal: 0,
             last_tool: None,
             ended: None,
+            agent: None,
+            ts_agent: 0,
         }
     }
 
@@ -102,6 +111,52 @@ impl Session {
 
     pub fn visible_tasks(&self) -> impl Iterator<Item = &Task> {
         self.tasks.iter().filter(|t| t.status != TaskStatus::Deleted)
+    }
+
+    /// Leave snapshot mode when incremental reports arrive (newer than the snapshot).
+    /// Returns false if the update is older than the current snapshot and must be ignored.
+    fn begin_incremental(&mut self, ts: u64) -> bool {
+        if self.plan_mode == PlanMode::Snapshot {
+            if ts <= self.ts_snapshot {
+                return false;
+            }
+            self.tasks.clear();
+        }
+        self.plan_mode = PlanMode::Incremental;
+        true
+    }
+
+    /// Create-or-update one task. A field only changes if this report is newer than the one
+    /// that set it (`>=` lets several reports inside one event apply in order).
+    fn upsert(&mut self, task_id: &str, subject: Option<&str>, status: Option<TaskStatus>, ts: u64, order: u64) {
+        let idx = match self.tasks.iter().position(|t| t.id == task_id) {
+            Some(i) => i,
+            None => {
+                self.tasks.push(Task {
+                    id: task_id.to_string(),
+                    label: None,
+                    status: TaskStatus::Pending,
+                    ts_status: 0,
+                    ts_label: 0,
+                    order,
+                });
+                self.tasks.sort_by_key(|t| t.order);
+                self.tasks.iter().position(|t| t.id == task_id).unwrap()
+            }
+        };
+        let t = &mut self.tasks[idx];
+        if let Some(st) = status {
+            if ts >= t.ts_status && !(ts == t.ts_status && t.ts_status != 0 && st == TaskStatus::Pending) {
+                t.status = st;
+                t.ts_status = ts;
+            }
+        }
+        if let Some(sub) = subject {
+            if ts > t.ts_label || t.label.is_none() {
+                t.label = Some(sub.to_string());
+                t.ts_label = ts;
+            }
+        }
     }
 
     fn signal(&mut self, ts: u64, s: LastSignal) {
@@ -180,6 +235,12 @@ impl State {
             if e.wo_env.is_some() && s.wo_env.is_none() {
                 s.wo_env = e.wo_env.clone();
             }
+            if let (Some(pid), Some(start)) = (e.agent_pid, e.agent_start) {
+                if ts >= s.ts_agent {
+                    s.agent = Some((pid, start));
+                    s.ts_agent = ts;
+                }
+            }
             // Any newer agent event after an end means the session was resumed.
             if let Some((end_ts, _)) = s.ended {
                 if ts > end_ts {
@@ -232,41 +293,25 @@ impl State {
             }
             Kind::TaskUpsert { task_id, subject, status } => {
                 s.signal(ts, LastSignal::Working);
-                if s.plan_mode == PlanMode::Snapshot && ts > s.ts_snapshot {
-                    // The agent switched to incremental reporting; start a fresh plan.
-                    s.tasks.clear();
+                if s.begin_incremental(ts) {
+                    // Claude ids are numeric and give the plan order; otherwise first-seen order.
+                    let order = task_id.parse::<u64>().unwrap_or(1_000_000 + ts);
+                    s.upsert(task_id, subject.as_deref(), *status, ts, order);
+                    s.rediscover();
                 }
-                if s.plan_mode != PlanMode::Snapshot || ts > s.ts_snapshot {
-                    s.plan_mode = PlanMode::Incremental;
-                    let idx = match s.tasks.iter().position(|t| &t.id == task_id) {
-                        Some(i) => i,
-                        None => {
-                            let order = task_id.parse::<u64>().unwrap_or(1_000_000 + ts);
-                            s.tasks.push(Task {
-                                id: task_id.clone(),
-                                label: None,
-                                status: TaskStatus::Pending,
-                                ts_status: 0,
-                                ts_label: 0,
-                                order,
-                            });
-                            s.tasks.sort_by_key(|t| t.order);
-                            s.tasks.iter().position(|t| &t.id == task_id).unwrap()
-                        }
-                    };
-                    let t = &mut s.tasks[idx];
-                    if let Some(st) = status {
-                        // A create (Pending) arriving late must not undo a newer status.
-                        if ts > t.ts_status {
-                            t.status = *st;
-                            t.ts_status = ts;
-                        }
+            }
+            Kind::Progress { declare, reports } => {
+                s.signal(ts, LastSignal::Working);
+                if s.begin_incremental(ts) {
+                    let mut n = 0u64;
+                    for label in declare {
+                        // Declaring a step never changes the status of an existing one.
+                        s.upsert(&step_id(label), Some(label), None, ts, 1_000_000 + ts + n);
+                        n += 1;
                     }
-                    if let Some(sub) = subject {
-                        if ts > t.ts_label || t.label.is_none() {
-                            t.label = Some(sub.clone());
-                            t.ts_label = ts;
-                        }
+                    for r in reports {
+                        s.upsert(&step_id(&r.label), Some(&r.label), Some(r.status), ts, 1_000_000 + ts + n);
+                        n += 1;
                     }
                     s.rediscover();
                 }
@@ -275,9 +320,29 @@ impl State {
         true
     }
 
-    /// Drop sessions with no events for `max_age_us`.
+    /// Drop sessions with no events for `max_age_us`, and cap the total count (oldest go first).
     pub fn prune(&mut self, now_us: u64, max_age_us: u64) {
         self.sessions.retain(|_, s| now_us.saturating_sub(s.last_ts.max(s.ts_manual)) <= max_age_us);
+        if self.sessions.len() > MAX_SESSIONS {
+            let mut by_age: Vec<(u64, String)> =
+                self.sessions.iter().map(|(k, s)| (s.last_ts.max(s.ts_manual), k.clone())).collect();
+            by_age.sort();
+            for (_, k) in by_age.into_iter().take(self.sessions.len() - MAX_SESSIONS) {
+                self.sessions.remove(&k);
+            }
+        }
+    }
+
+    /// Sessions whose recorded agent process no longer exists although no `SessionEnd` arrived.
+    /// Returns (provider, session_id, pid, start). Sessions without a known process are left alone.
+    pub fn exited_agents(&self, alive: impl Fn(u32, u64) -> bool) -> Vec<(Provider, String, u32, u64)> {
+        self.sessions
+            .values()
+            .filter(|s| s.ended.is_none())
+            .filter_map(|s| s.agent.map(|(p, st)| (s, p, st)))
+            .filter(|(_, p, st)| !alive(*p, *st))
+            .map(|(s, p, st)| (s.provider, s.session_id.clone(), p, st))
+            .collect()
     }
 }
 
@@ -408,6 +473,8 @@ mod tests {
             session_id: "s1".into(),
             cwd: Some("/tmp".into()),
             wo_env: None,
+            agent_pid: None,
+            agent_start: None,
             kind,
         }
     }
@@ -481,6 +548,48 @@ mod tests {
         st.apply(&ev("b", 2_000, Kind::PromptSubmit));
         st.apply(&ev("a", 1_000, Kind::SessionEnd { reason: None }));
         assert!(sess(&st).ended.is_none());
+    }
+
+    #[test]
+    fn progress_convention_declares_and_reports() {
+        let mut st = State::default();
+        let prog = |id: &str, ts, declare: &[&str], reports: &[(&str, TaskStatus)]| {
+            ev(id, ts, Kind::Progress {
+                declare: declare.iter().map(|s| s.to_string()).collect(),
+                reports: reports.iter().map(|(l, s)| PlanStep { label: l.to_string(), status: *s }).collect(),
+            })
+        };
+        st.apply(&prog("a", 10, &["Prepare data", "Rust export", "Tests"], &[]));
+        st.apply(&prog("b", 20, &[], &[("prepare  DATA", TaskStatus::Completed), ("Rust export", TaskStatus::InProgress)]));
+        st.apply(&prog("c", 30, &["Prepare data", "Rust export", "Tests", "Migration fix"], &[])); // re-declare: no reset
+        st.apply(&prog("d", 15, &[], &[("Rust export", TaskStatus::Pending)])); // stale
+        st.apply(&prog("e", 40, &[], &[("Tests", TaskStatus::Blocked)]));
+        let got: Vec<_> = sess(&st).tasks.iter().map(|t| (t.label.clone().unwrap(), t.status)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Prepare data".into(), TaskStatus::Completed),
+                ("Rust export".into(), TaskStatus::InProgress),
+                ("Tests".into(), TaskStatus::Blocked),
+                ("Migration fix".into(), TaskStatus::Pending),
+            ]
+        );
+    }
+
+    #[test]
+    fn exited_agent_is_detected_only_with_known_process() {
+        let mut st = State::default();
+        let mut e = ev("a", 1, Kind::SessionStart);
+        e.agent_pid = Some(42);
+        e.agent_start = Some(7);
+        st.apply(&e);
+        let mut other = ev("b", 1, Kind::SessionStart);
+        other.session_id = "no-pid".into();
+        st.apply(&other);
+        let gone = st.exited_agents(|_, _| false);
+        assert_eq!(gone.len(), 1, "a session without a known process is never reconciled");
+        assert_eq!(gone[0].1, "s1");
+        assert!(st.exited_agents(|p, s| p == 42 && s == 7).is_empty());
     }
 
     struct Idx(Vec<WoKey>);

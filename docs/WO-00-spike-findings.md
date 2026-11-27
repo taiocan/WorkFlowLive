@@ -9,11 +9,12 @@ Raw captures were taken in scratch projects with a logging hook. Nothing here wa
 |---|---|
 | Plan events | **Incremental.** The `TaskCreate` tool returns `tool_response.task.id` (`"1"`, `"2"`, …) plus `subject`. `TaskUpdate` input has `{taskId, status}`, and its response has `statusChange {from, to}` (`pending → in_progress → completed`). There is no full-snapshot event. |
 | Dedicated hook events | `TaskCreated {task_id, task_subject, task_description}` and `TaskCompleted {task_id, …}` fire. Nothing fires for `in_progress`; that change is visible only through `PostToolUse` on `TaskUpdate`. |
-| Task tool availability | Headless `claude -p` does **not** include the Task* tools by default; they appear only with `--tools TaskCreate,…`. Interactive sessions need to be confirmed in the pilot. With no task tools, the session shows as *unstructured activity*. |
+| Task tool availability | **Off by default, both headless and interactive** (an interactive TUI was verified via tmux). They turn on with `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`, which can also be set in the project's `settings.local.json` `env` block (`wfl-hook install-claude --enable-task-tools`). With task tools on, an interactive session showed live `in_progress` → completed, then "waiting for you", then ended. |
 | Session identity | Every payload has `session_id` (UUID) and `cwd`. Some also carry `prompt_id`. `SessionStart.source` takes values such as `startup`. |
 | Lifecycle | `SessionStart`, `UserPromptSubmit`, `Stop` (end of each turn, **not** end of the session), `SessionEnd {reason}`. |
 | Env propagation | `WFL_WORK_ORDER` from the launching shell is visible to hooks. |
 | Async delivery | `"async": true` works: a 6 s hook added ~0 s (sync: +5 s). **However**, async hook processes are killed when a headless session exits (the write never happened). So the hook must finish in milliseconds, and the last events (`Stop`/`SessionEnd`) may be lost. |
+| Decision (follow-up) | Hooks are installed **synchronously**, since the hook takes ~2 ms and is capped at 155 ms. 3 of 3 normal exits then delivered `SessionEnd`. When a session dies without one (SIGKILL, crash, Codex usage-limit error), the collector reconciles it from the recorded agent process (pid + start time): the session becomes *ended* and an in-progress task becomes *unknown*. |
 | Ordering | Hook timestamps are ordered in the capture. With async delivery, the arrival order is not guaranteed, so ordering uses a per-session hook-side `seq` / timestamp. |
 
 ## Codex 0.172.0
@@ -28,8 +29,7 @@ Raw captures were taken in scratch projects with a logging hook. Nothing here wa
 
 ## Not yet verified
 
-- VS Code extension sessions (Claude and Codex). These must be checked by hand during the pilot, because the GUI can't be driven from here.
-- Interactive Claude TUI: whether the Task* tools are on by default.
+- VS Code extension sessions (Claude and Codex). These must be checked by hand during the pilot, because the GUI can't be driven from here. The VS Code Claude extension runs the same `claude` binary (`anthropic.claude-code-2.1.332`) and reads the same project settings.
 
 ## Contract decisions taken from this spike
 

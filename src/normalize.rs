@@ -4,6 +4,7 @@
 //! codex-cli 0.172.0. Unknown shapes produce `None` (ignored), never an error for the agent.
 
 use crate::event::{clean_label, Event, Kind, PlanStep, Provider, TaskStatus, CONTRACT_VERSION, MAX_TASKS};
+use crate::progress;
 use serde_json::Value;
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -96,6 +97,14 @@ pub fn normalize(provider: Provider, raw: &Value, wo_env: Option<String>, ts_us:
             };
             Kind::PlanSnapshot { steps: steps_from(obj.get("plan")?, &["step", "content"])? }
         }
+        // Progress convention: `wfl progress ...` observed in a shell command. Only the parsed
+        // step labels are kept; the command text itself is never retained.
+        ("PostToolUse", "Bash") | ("PostToolUse", "exec_command") | ("PostToolUse", "shell")
+            if s(input, "command").and_then(progress::find_in_command).is_some() =>
+        {
+            let c = progress::find_in_command(s(input, "command").unwrap_or_default())?;
+            Kind::Progress { declare: c.declare, reports: c.reports }
+        }
         ("PostToolUse", t) | ("PreToolUse", t) if !t.is_empty() => {
             if hook == "PreToolUse" {
                 return None; // one activity event per tool call is enough
@@ -127,6 +136,8 @@ pub fn normalize(provider: Provider, raw: &Value, wo_env: Option<String>, ts_us:
         session_id,
         cwd,
         wo_env: wo_env.filter(|w| !w.trim().is_empty()),
+        agent_pid: None,
+        agent_start: None,
         kind,
     }
     .sanitize()
@@ -188,6 +199,22 @@ mod tests {
             k => panic!("{k:?}"),
         }
         assert_eq!(e.wo_env.as_deref(), Some("WO-A3"));
+    }
+
+    #[test]
+    fn codex_progress_convention_from_bash_command() {
+        let raw = json!({"session_id":"01a2","hook_event_name":"PostToolUse","tool_name":"Bash",
+            "tool_input":{"command":"wfl progress --step \"Rust testing\" --status active && cargo test --secret-flag"}});
+        let e = normalize(Provider::Codex, &raw, None, 9).unwrap();
+        assert_eq!(
+            e.kind,
+            Kind::Progress { declare: vec![], reports: vec![PlanStep { label: "Rust testing".into(), status: TaskStatus::InProgress }] }
+        );
+        assert!(!serde_json::to_string(&e).unwrap().contains("secret"), "command text is not retained");
+        // Any other command is only activity (tool name), never its text.
+        let raw = json!({"session_id":"01a2","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"cat secret.txt"}});
+        let e = normalize(Provider::Codex, &raw, None, 9).unwrap();
+        assert_eq!(e.kind, Kind::Activity { tool: "Bash".into() });
     }
 
     #[test]

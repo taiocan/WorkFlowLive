@@ -25,13 +25,25 @@ cargo test
 ## Connect Claude Code (project-level)
 
 ```sh
-./target/release/wfl-hook install-claude /home/rimo/projects/EvidenceAtlas    # writes .claude/settings.local.json
+./target/release/wfl-hook install-claude /home/rimo/projects/EvidenceAtlas --enable-task-tools    # writes .claude/settings.local.json
 ./target/release/wfl-hook status-claude /home/rimo/projects/EvidenceAtlas
 ./target/release/wfl-hook uninstall-claude /home/rimo/projects/EvidenceAtlas  # removes only our entries
 ```
 
-- The installer keeps all existing settings and hooks and writes a `.wfl-backup` copy first.
-- It installs async hooks for lifecycle and plan events only: `SessionStart`, `UserPromptSubmit`, `PostToolUse` (TaskCreate/TaskUpdate/TodoWrite), `TaskCreated`, `TaskCompleted`, `Notification`, `Stop` and `SessionEnd`.
+- The installer keeps all existing settings and hooks and writes a `.wfl-backup` copy first. If the file isn't git-ignored, the installer adds it to the repo-local `.git/info/exclude`, so the project's `git status` stays clean and nothing committed changes.
+- `--enable-task-tools` sets `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` for the project. Claude Code 2.1.332 ships with its task tools **off**, even in interactive sessions, so without this flag Claude sessions show as unstructured. Uninstall removes the setting only if the installer added it.
+- It installs hooks for lifecycle and plan events only: `SessionStart`, `UserPromptSubmit`, `PostToolUse` (TaskCreate/TaskUpdate/TodoWrite), `TaskCreated`, `TaskCompleted`, `Notification`, `Stop` and `SessionEnd`.
+- The hooks are **synchronous** (~2 ms each, capped at 155 ms). Claude kills async hooks when a session exits, which lost final events. With sync hooks, 3 of 3 normal exits delivered `SessionEnd`.
+
+## Connect Codex (project-level)
+
+```sh
+./target/release/wfl-hook install-codex /home/rimo/projects/EvidenceAtlas     # writes .codex/hooks.json
+```
+
+- Codex runs project hooks only after you review them once. Start `codex` in the project and choose "Trust all and continue".
+- Codex 0.172 has no plan tool, so structured blocks come from the optional `wfl progress` convention. See `docs/progress-convention.md`, and `docs/WO-04-codex-investigation.md` for why.
+- Without the convention, a Codex session shows "Unstructured activity".
 
 To link a session to a work order, start the agent with `WFL_WORK_ORDER=WO-B1 claude`, or `BASELINE/WO-B1` if the ID is ambiguous. The link is resolved in this order:
 
@@ -49,6 +61,8 @@ A conflicting ID is flagged, and the existing link is never switched silently.
 | Turn ended · waiting for you | `Stop` was received. The session is **not** finished. |
 | Waiting for input | A permission or notification prompt was received. |
 | No recent events / Disconnected | Silence. Shown as unknown, never as failed. Active blocks become dashed. |
+| Session ended · agent process exited | No `SessionEnd` arrived, but the recorded agent process (pid + start time) is gone. Tasks keep their last reported status; any still in progress become *unknown*. |
+| Reported blocked | The agent reported the step as blocked via `wfl progress`. |
 | Backlog: … | The status quoted verbatim from the initiative README, which is authoritative. A disagreeing WO file shows a ⚠. |
 | Unstructured activity | The session reported no plan, so no blocks are invented. |
 
@@ -56,23 +70,40 @@ Initiatives are shown only while at least one WO is not terminal (`DONE`, `ACCEP
 
 ## Data, privacy and security
 
-- Data lives in `~/.local/share/workflowlive/` (override with `WFL_DATA_DIR`). The port is 8765 (override with `WFL_PORT`).
-- `events.jsonl` stores sanitized events only: ids, task labels (≤140 chars), tool names and timestamps. It never stores prompts, task descriptions, commands, tool output or transcripts.
-- The log is checkpointed into `state.json` and rotated at 4 MB. Torn lines are skipped on replay. Sessions are kept for 7 days.
+Data lives in `~/.local/share/workflowlive/` (override with `WFL_DATA_DIR`). The port is 8765 (override with `WFL_PORT`).
+
+**What is persisted.** Each line of `events.jsonl` is a sanitized contract event. It is never a raw hook payload.
+
+| Kept | Never kept |
+|---|---|
+| Event, session and task ids; timestamps; provider | Prompts and assistant messages |
+| Working directory and `WFL_WORK_ORDER` value | Task **descriptions** (Claude sends them; dropped in the hook) |
+| Task **subjects**/step labels (cleaned, ≤140 chars, ≤200 per session) | Shell commands, tool inputs and outputs |
+| Tool name (e.g. `Bash`) for activity | Transcripts and reasoning |
+| Agent process id + start time | `wfl progress` command text (only the parsed labels and statuses) |
+
+A task label is the agent's own short title for a step. If a label itself is sensitive, it is stored like any other label.
+
+**Bounds.**
+- When `events.jsonl` reaches 4 MB, the state is checkpointed into `state.json` and the log moves to `events.prev.jsonl`. Disk use is about 8 MB of log plus the checkpoint. A 30,000-event stress test left 2.8 MB + 4.0 MB + 0.7 MB, and server RSS was 6 MB.
+- The checkpoint is bounded by a 7-day session retention, at most 2,000 sessions, at most 200 tasks per session, and a 20,000-id dedup window.
+- Torn lines are skipped on replay.
+
+**Security.**
 - The server binds to 127.0.0.1 only.
-  - `POST /events` and `/assign` require the bearer token in `token` (mode 0600).
-  - The Host header is checked (anti DNS-rebinding) and so is Origin (anti CSRF).
-  - Bodies are limited to 64 KB, and a strict CSP is applied.
-  - All labels are rendered as text.
-- The hook fails open: it always exits 0 and prints nothing. Measured: ~2 ms per call when the server is up or down, and at most ~155 ms when the server is hung.
+- `POST /events` and `/assign` require the bearer token in `token` (mode 0600).
+- Host is checked (anti DNS-rebinding) and Origin is checked (anti CSRF).
+- Bodies are limited to 64 KB, a strict CSP is applied, and all labels are rendered as text.
+
+**Fail-open.** The hook always exits 0 and prints nothing. Measured: ~2 ms per call when the server is up or down, and at most ~155 ms when the server is hung.
 
 ## Status
 
 | WO | State |
 |---|---|
 | WO-00 Feasibility spike | Done: `docs/WO-00-spike-findings.md` |
-| WO-01 Contract + collector | Done: 25 tests |
+| WO-01 Contract + collector | Done. Adds progress events, agent-process reconciliation and a session cap. |
 | WO-02 Dashboard + SSE | Done: verified in headless Chromium |
-| WO-03 Claude adapter | Verified with a real headless Claude session in a scratch repo. Pending: an interactive and VS Code session in EvidenceAtlas. |
-| WO-04 Codex adapter | Normalizer ready. Blocked on facts: `update_plan` is not exposed in codex 0.172, and hooks need persisted trust. |
-| WO-05 Multi-project + resilience | Multi-project scanning and recovery work. Pending: run against all projects, and soak-test RAM/CPU. |
+| WO-03 Claude adapter | Real headless sessions verified, including SIGKILL reconciliation. **Pending: an interactive terminal and VS Code session in EvidenceAtlas.** |
+| WO-04 Codex adapter | Investigation done. The convention is implemented and verified through the real hook. **Pending: a real Codex model run, blocked by the Codex usage limit until 2026-12-02.** |
+| WO-05 Multi-project + resilience | Multi-project scanning, recovery and bounded storage verified. Pending: run against all projects. |

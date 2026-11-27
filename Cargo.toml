@@ -16,6 +16,10 @@ path = "src/main.rs"
 name = "wfl-hook"
 path = "src/bin/wfl-hook.rs"
 
+[[bin]]
+name = "wfl"
+path = "src/bin/wfl.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -42,6 +42,8 @@ h2{font-size:17px;font-weight:620;letter-spacing:-.3px;margin:0}
 .step.in_progress.waiting{border-color:var(--amber);background:#2a2619;box-shadow:none}
 .step.in_progress.waiting .status{color:var(--amber)}
 .step.pending .label{color:#a1aab5}
+.step.blocked{border-color:var(--amber);background:#2a2619}
+.step.blocked .status{color:var(--amber)}
 .step.unknown{border-style:dashed;border-color:#59616b;background:transparent}
 .step.in_progress:not(.waiting):before{content:'';position:absolute;top:-4px;left:8px;width:7px;height:7px;background:#c6e4ff;border-radius:100%;box-shadow:0 0 9px #75b9ff;animation:travel 3.2s ease-in-out infinite alternate}
 @keyframes travel{to{left:calc(100% - 15px)}}

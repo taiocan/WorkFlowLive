@@ -5,13 +5,14 @@
 //!   wfl-hook install-claude <project-dir>       (adds hooks to <dir>/.claude/settings.local.json)
 //!   wfl-hook uninstall-claude <project-dir>
 //!   wfl-hook status-claude <project-dir>
+//!   wfl-hook install-codex|uninstall-codex|status-codex <project-dir>   (<dir>/.codex/hooks.json)
 
 use serde_json::{json, Map, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use workflowlive::event::Provider;
-use workflowlive::{client, config, normalize, now_us};
+use workflowlive::{client, config, normalize, now_us, procinfo};
 
 const MAX_STDIN: u64 = 2 * 1024 * 1024;
 const POST_TIMEOUT: Duration = Duration::from_millis(150);
@@ -22,11 +23,20 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("claude") => observe(Provider::Claude),
         Some("codex") => observe(Provider::Codex),
-        Some("install-claude") => admin(install_claude(args.get(1))),
+        Some("install-claude") => admin(install_claude(args.get(1)).and_then(|m| {
+            if args.iter().any(|a| a == "--enable-task-tools") {
+                enable_task_tools(args.get(1)).map(|n| format!("{m}\n{n}"))
+            } else {
+                Ok(format!("{m}\nnote: Claude Code 2.1.332 has no task tools by default (no plan → unstructured activity). Re-run with --enable-task-tools to turn on its native TaskCreate/TaskUpdate for this project."))
+            }
+        })),
         Some("uninstall-claude") => admin(uninstall_claude(args.get(1))),
         Some("status-claude") => admin(status_claude(args.get(1))),
+        Some("install-codex") => admin(install(&CODEX, args.get(1))),
+        Some("uninstall-codex") => admin(uninstall(&CODEX, args.get(1))),
+        Some("status-codex") => admin(status(&CODEX, args.get(1))),
         _ => {
-            eprintln!("usage: wfl-hook claude|codex | install-claude <dir> | uninstall-claude <dir> | status-claude <dir>");
+            eprintln!("usage: wfl-hook claude|codex | install-|uninstall-|status-{{claude,codex}} <project-dir>");
         }
     }
     // Observation path always exits 0; admin() exits explicitly on failure.
@@ -42,7 +52,11 @@ fn observe(provider: Provider) {
         }
         let Ok(raw) = serde_json::from_slice::<Value>(&buf) else { return };
         let wo_env = std::env::var("WFL_WORK_ORDER").ok();
-        let Some(event) = normalize::normalize(provider, &raw, wo_env, ts) else { return };
+        let Some(mut event) = normalize::normalize(provider, &raw, wo_env, ts) else { return };
+        if let Some((pid, start)) = procinfo::agent_process(provider) {
+            event.agent_pid = Some(pid);
+            event.agent_start = Some(start);
+        }
         let Some(token) = config::read_token() else { return };
         let Ok(body) = serde_json::to_vec(&event) else { return };
         let _ = client::post_json(config::port(), "/events", &token, &body, POST_TIMEOUT);
@@ -59,14 +73,59 @@ fn admin(r: Result<String, String>) {
     }
 }
 
-fn settings_path(dir: Option<&String>) -> Result<PathBuf, String> {
+struct Agent {
+    name: &'static str,
+    /// Settings file relative to the project dir.
+    file: &'static str,
+    events: &'static [(&'static str, Option<&'static str>)],
+    /// Extra keys for each hook command entry.
+    extra: fn() -> Value,
+    note: &'static str,
+}
+
+/// Claude: lifecycle + plan events only. Synchronous: the hook takes ~2 ms (≤155 ms if the
+/// collector hangs), and async hooks were shown to be killed at session exit (WO-00 spike),
+/// which lost final events.
+const CLAUDE: Agent = Agent {
+    name: "claude",
+    file: ".claude/settings.local.json",
+    events: &[
+        ("SessionStart", None),
+        ("UserPromptSubmit", None),
+        ("PostToolUse", Some("TaskCreate|TaskUpdate|TodoWrite")),
+        ("TaskCreated", None),
+        ("TaskCompleted", None),
+        ("Notification", None),
+        ("Stop", None),
+        ("SessionEnd", None),
+    ],
+    extra: || json!({ "timeout": 2 }),
+    note: "",
+};
+
+/// Codex 0.172 has no plan tool, so PostToolUse on shell commands is needed to observe the
+/// `wfl progress` convention (and gives activity/liveness). Only the tool name is kept for other commands.
+const CODEX: Agent = Agent {
+    name: "codex",
+    file: ".codex/hooks.json",
+    events: &[
+        ("SessionStart", None),
+        ("UserPromptSubmit", None),
+        ("PostToolUse", Some("Bash")),
+        ("PermissionRequest", None),
+        ("Stop", None),
+    ],
+    extra: || json!({}),
+    note: "\nCodex runs project hooks only after you trust them: start `codex` in this project once and choose \"Trust all and continue\" when it says the hooks need review.",
+};
+
+fn settings_path(agent: &Agent, dir: Option<&String>) -> Result<PathBuf, String> {
     let dir = dir.ok_or("missing <project-dir>")?;
     let d = Path::new(dir);
     if !d.is_dir() {
         return Err(format!("{dir} is not a directory"));
     }
-    // settings.local.json: personal, not committed — keeps the project's governed files untouched.
-    Ok(d.join(".claude").join("settings.local.json"))
+    Ok(d.join(agent.file))
 }
 
 fn load(path: &Path) -> Result<Value, String> {
@@ -110,30 +169,22 @@ fn strip_ours(hooks: &mut Map<String, Value>) -> usize {
     removed
 }
 
-/// Lifecycle + plan events only (plan review: no per-tool activity capture initially).
-const CLAUDE_EVENTS: &[(&str, Option<&str>)] = &[
-    ("SessionStart", None),
-    ("UserPromptSubmit", None),
-    ("PostToolUse", Some("TaskCreate|TaskUpdate|TodoWrite")),
-    ("TaskCreated", None),
-    ("TaskCompleted", None),
-    ("Notification", None),
-    ("Stop", None),
-    ("SessionEnd", None),
-];
-
-fn install_claude(dir: Option<&String>) -> Result<String, String> {
-    let path = settings_path(dir)?;
+fn install(agent: &Agent, dir: Option<&String>) -> Result<String, String> {
+    let path = settings_path(agent, dir)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    let cmd = format!("{} claude", shell_quote(&exe.to_string_lossy()));
+    let cmd = format!("{} {}", shell_quote(&exe.to_string_lossy()), agent.name);
     let mut v = load(&path)?;
     let obj = v.as_object_mut().ok_or("settings root is not an object")?;
     let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
     let hooks = hooks.as_object_mut().ok_or("\"hooks\" is not an object")?;
     strip_ours(hooks);
-    for (ev, matcher) in CLAUDE_EVENTS {
-        let mut entry = json!({ "hooks": [ { "type": "command", "command": cmd, "async": true, "timeout": 5 } ] });
+    for (ev, matcher) in agent.events {
+        let mut h = json!({ "type": "command", "command": cmd });
+        if let (Some(o), Some(x)) = (h.as_object_mut(), (agent.extra)().as_object()) {
+            o.extend(x.clone());
+        }
+        let mut entry = json!({ "hooks": [h] });
         if let Some(m) = matcher {
             entry["matcher"] = json!(m);
         }
@@ -141,11 +192,51 @@ fn install_claude(dir: Option<&String>) -> Result<String, String> {
         list.as_array_mut().ok_or(format!("hooks.{ev} is not an array"))?.push(entry);
     }
     save(&path, &v)?;
-    Ok(format!("installed {} WorkFlow Live hooks in {}", CLAUDE_EVENTS.len(), path.display()))
+    let excluded = exclude_locally(Path::new(dir.unwrap()), agent.file);
+    Ok(format!(
+        "installed {} WorkFlow Live {} hooks in {}{}{}",
+        agent.events.len(),
+        agent.name,
+        path.display(),
+        excluded.map(|e| format!("\n{e}")).unwrap_or_default(),
+        agent.note
+    ))
 }
 
-fn uninstall_claude(dir: Option<&String>) -> Result<String, String> {
-    let path = settings_path(dir)?;
+/// Keep the project's `git status` clean without touching any committed file: if the settings
+/// file is not already ignored, list it in the repo-local `.git/info/exclude`.
+fn exclude_locally(dir: &Path, rel: &str) -> Option<String> {
+    let ignored = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["check-ignore", "-q", rel])
+        .status()
+        .ok()?;
+    if ignored.success() {
+        return None; // already ignored (or not a git repo → status 128 handled below)
+    }
+    if ignored.code() != Some(1) {
+        return None; // not a git repository
+    }
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--git-path", "info/exclude"]).output().ok()?;
+    let p = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    let path = if Path::new(&p).is_absolute() { PathBuf::from(p) } else { dir.join(p) };
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    let line = format!("/{rel}*"); // also covers the .wfl-backup / .tmp siblings
+    if text.lines().any(|l| l.trim() == line) {
+        return None;
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!("# WorkFlow Live hooks (local only)\n{line}\n"));
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    std::fs::write(&path, text).ok()?;
+    Some(format!("added {line} to {} (local, never committed)", path.display()))
+}
+
+fn uninstall(agent: &Agent, dir: Option<&String>) -> Result<String, String> {
+    let path = settings_path(agent, dir)?;
     if !path.exists() {
         return Ok("nothing to remove".into());
     }
@@ -163,8 +254,8 @@ fn uninstall_claude(dir: Option<&String>) -> Result<String, String> {
     Ok(format!("removed {removed} WorkFlow Live hook entries from {}", path.display()))
 }
 
-fn status_claude(dir: Option<&String>) -> Result<String, String> {
-    let path = settings_path(dir)?;
+fn status(agent: &Agent, dir: Option<&String>) -> Result<String, String> {
+    let path = settings_path(agent, dir)?;
     let v = load(&path)?;
     let n = v
         .get("hooks")
@@ -172,6 +263,56 @@ fn status_claude(dir: Option<&String>) -> Result<String, String> {
         .map(|h| h.values().filter_map(Value::as_array).flatten().filter(|e| is_ours(e)).count())
         .unwrap_or(0);
     Ok(format!("{n} WorkFlow Live hook entries in {}", path.display()))
+}
+
+/// Marker so uninstall only removes the env setting if we added it.
+const TASK_ENV: &str = "CLAUDE_CODE_ENABLE_TODO_TOOLS";
+const TASK_ENV_MARKER: &str = "WFL_ENABLED_TODO_TOOLS";
+
+/// Turn on Claude Code's native task tools for this project (settings.local.json "env").
+fn enable_task_tools(dir: Option<&String>) -> Result<String, String> {
+    let path = settings_path(&CLAUDE, dir)?;
+    let mut v = load(&path)?;
+    let env = v.as_object_mut().ok_or("settings root is not an object")?.entry("env").or_insert_with(|| json!({}));
+    let env = env.as_object_mut().ok_or("\"env\" is not an object")?;
+    if env.get(TASK_ENV).and_then(Value::as_str) == Some("1") && !env.contains_key(TASK_ENV_MARKER) {
+        return Ok(format!("{TASK_ENV} was already enabled by you; left as is"));
+    }
+    env.insert(TASK_ENV.into(), json!("1"));
+    env.insert(TASK_ENV_MARKER.into(), json!("1"));
+    save(&path, &v)?;
+    Ok(format!("enabled Claude Code task tools ({TASK_ENV}=1) for this project"))
+}
+
+fn disable_task_tools(v: &mut Value) -> bool {
+    let Some(env) = v.get_mut("env").and_then(Value::as_object_mut) else { return false };
+    if env.remove(TASK_ENV_MARKER).is_none() {
+        return false; // not ours
+    }
+    env.remove(TASK_ENV);
+    if env.is_empty() {
+        v.as_object_mut().unwrap().remove("env");
+    }
+    true
+}
+
+fn install_claude(dir: Option<&String>) -> Result<String, String> {
+    install(&CLAUDE, dir)
+}
+fn uninstall_claude(dir: Option<&String>) -> Result<String, String> {
+    let msg = uninstall(&CLAUDE, dir)?;
+    let path = settings_path(&CLAUDE, dir)?;
+    if path.exists() {
+        let mut v = load(&path)?;
+        if disable_task_tools(&mut v) {
+            save(&path, &v)?;
+            return Ok(format!("{msg}\nremoved the task-tools setting WorkFlow Live had added"));
+        }
+    }
+    Ok(msg)
+}
+fn status_claude(dir: Option<&String>) -> Result<String, String> {
+    status(&CLAUDE, dir)
 }
 
 fn shell_quote(s: &str) -> String {

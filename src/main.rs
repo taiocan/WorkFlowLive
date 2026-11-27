@@ -151,6 +151,7 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
                 if n.is_multiple_of(360) {
                     app.state.lock().unwrap().prune(now_us(), SESSION_RETENTION_US);
                 }
+                reconcile_exited(&app);
             }
         });
     }
@@ -176,6 +177,30 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
     let st = app.state.lock().unwrap();
     let _ = app.store.lock().unwrap().checkpoint(&st);
     Ok(())
+}
+
+/// Lost-event reconciliation: when the agent process a session ran in has exited and no
+/// `SessionEnd` arrived (e.g. async hooks killed at exit), record the end — with the reason —
+/// so the session stops looking active. Tasks keep their last reported status; any still
+/// "in progress" render as unknown. Completion is never inferred.
+fn reconcile_exited(app: &App) {
+    let gone = app.state.lock().unwrap().exited_agents(workflowlive::procinfo::alive);
+    for (provider, sid, pid, start) in gone {
+        let ts = now_us();
+        let e = Event {
+            v: CONTRACT_VERSION,
+            event_id: format!("reconcile:{}:{sid}:{pid}-{start}", provider.as_str()),
+            ts_us: ts,
+            provider,
+            session_id: sid,
+            cwd: None,
+            wo_env: None,
+            agent_pid: None,
+            agent_start: None,
+            kind: Kind::SessionEnd { reason: Some("agent process exited; no SessionEnd received".into()) },
+        };
+        let _ = ingest(app, e);
+    }
 }
 
 // ----- Request guards --------------------------------------------------------------------
@@ -334,6 +359,8 @@ async fn post_assign(Ax(app): Ax<Shared>, h: HeaderMap, body: Bytes) -> Response
         session_id: sid.to_string(),
         cwd: None,
         wo_env: None,
+        agent_pid: None,
+        agent_start: None,
         kind: Kind::Assign { wo: req.wo },
     };
     match ingest(&app, e) {
@@ -375,6 +402,8 @@ fn sim(args: &[String]) {
             session_id: sid.clone(),
             cwd: Some(cwd.clone()),
             wo_env: wo.clone(),
+            agent_pid: None,
+            agent_start: None,
             kind,
         };
         let code = client::post_json(port, "/events", &token, &serde_json::to_vec(&e).unwrap(), Duration::from_millis(500));
