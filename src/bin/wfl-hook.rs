@@ -209,7 +209,8 @@ fn exclude_locally(dir: &Path, rel: &str) -> Option<String> {
     let ignored = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["check-ignore", "-q", rel])
+        // The backup sibling must be covered too, not just the settings file itself.
+        .args(["check-ignore", "-q", &format!("{rel}.wfl-backup")])
         .status()
         .ok()?;
     if ignored.success() {
