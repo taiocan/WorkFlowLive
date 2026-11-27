@@ -21,6 +21,7 @@ function ago(us) {
 }
 
 const LIVENESS = {
+  started: ['Started · waiting for your first prompt', ''],
   working: ['Working', 'live'],
   waiting_user: ['Turn ended · waiting for you', 'wait'],
   waiting_input: ['Waiting for input', 'wait'],
@@ -34,7 +35,9 @@ const BLOCK = { pending: '○ Pending', in_progress: '● Reported in progress',
 function sessionMeta(s, withUnassign) {
   const m = el('div', 'sess-meta');
   m.append(el('span', '', PROVIDER[s.provider] || s.provider), el('span', '', '·'));
-  const [label, cls] = LIVENESS[s.liveness] || [s.liveness, ''];
+  let [label, cls] = LIVENESS[s.liveness] || [s.liveness, ''];
+  if (s.liveness === 'waiting_input' && s.waiting_reason === 'permission') label = 'Waiting for your permission';
+  if (s.liveness === 'waiting_input' && s.waiting_reason === 'question') label = 'Waiting for your answer';
   m.append(el('span', cls, label), el('span', '', '·'), el('span', '', 'last event ' + ago(s.last_seen_us)));
   if (s.reported_complete) m.append(el('span', '', '·'), el('span', 'done', 'all tasks reported complete'));
   if (s.assoc_source) m.append(el('span', 'chip', 'linked via ' + s.assoc_source));

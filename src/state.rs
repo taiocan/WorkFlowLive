@@ -77,6 +77,9 @@ pub struct Session {
     pub agent: Option<(u32, u64)>,
     #[serde(default)]
     pub ts_agent: u64,
+    /// Why the agent is waiting on the user ("permission" | "question"), if it said.
+    #[serde(default)]
+    pub waiting_reason: Option<String>,
 }
 
 impl Session {
@@ -102,6 +105,7 @@ impl Session {
             ended: None,
             agent: None,
             ts_agent: 0,
+            waiting_reason: None,
         }
     }
 
@@ -258,7 +262,12 @@ impl State {
                     s.last_tool = Some(tool.clone());
                 }
             }
-            Kind::WaitingInput => s.signal(ts, LastSignal::WaitingInput),
+            Kind::WaitingInput { reason } => {
+                s.signal(ts, LastSignal::WaitingInput);
+                if ts >= s.ts_signal {
+                    s.waiting_reason = reason.clone();
+                }
+            }
             Kind::Stop => s.signal(ts, LastSignal::TurnEnded),
             Kind::SessionEnd { reason } => {
                 if s.ended.as_ref().is_none_or(|(t, _)| ts > *t) && ts >= s.last_ts {
@@ -429,6 +438,8 @@ pub const DISCONNECTED_AFTER_US: u64 = 30 * 60 * 1_000_000;
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Liveness {
+    /// Session started; no prompt yet.
+    Started,
     /// Recent activity observed.
     Working,
     /// Turn ended (`Stop`); waiting for the user.
@@ -454,7 +465,8 @@ pub fn liveness(s: &Session, now_us: u64) -> Liveness {
     match s.last_signal {
         LastSignal::TurnEnded => Liveness::WaitingUser,
         LastSignal::WaitingInput => Liveness::WaitingInput,
-        LastSignal::Started | LastSignal::Working if silent > IDLE_AFTER_US => Liveness::Quiet,
+        LastSignal::Started => Liveness::Started,
+        LastSignal::Working if silent > IDLE_AFTER_US => Liveness::Quiet,
         _ => Liveness::Working,
     }
 }
@@ -533,6 +545,7 @@ mod tests {
     fn stop_is_not_end_and_silence_is_not_failure() {
         let mut st = State::default();
         st.apply(&ev("a", 1_000, Kind::SessionStart));
+        assert_eq!(liveness(sess(&st), 1_500), Liveness::Started, "no prompt yet is not 'working'");
         st.apply(&ev("b", 2_000, Kind::Stop));
         assert_eq!(liveness(sess(&st), 3_000), Liveness::WaitingUser);
         assert_eq!(liveness(sess(&st), 2_000 + DISCONNECTED_AFTER_US + 1), Liveness::Disconnected);

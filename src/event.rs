@@ -98,8 +98,12 @@ pub enum Kind {
     },
     /// Observed tool activity (tool name only).
     Activity { tool: String },
-    /// The agent is waiting on the user (permission prompt, idle notification).
-    WaitingInput,
+    /// The agent is blocked on the user: `reason` is "permission" or "question".
+    /// (Claude's idle notification is not this — it maps to `Stop`: the turn is over.)
+    WaitingInput {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// A turn ended. The session is NOT complete.
     Stop,
     SessionEnd {

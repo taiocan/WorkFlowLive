@@ -15,7 +15,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tokio_stream::wrappers::BroadcastStream;
+use std::future::IntoFuture;
+use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::StreamExt;
 use workflowlive::backlog::{self, Project, WoKey};
 use workflowlive::event::{valid_id, Event, Kind, Provider, TaskStatus, CONTRACT_VERSION};
@@ -58,6 +59,8 @@ struct App {
     tx: broadcast::Sender<()>,
     token: String,
     port: u16,
+    /// Flips to true when shutdown starts; ends open SSE streams so shutdown can't hang.
+    shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 type Shared = Arc<App>;
@@ -109,6 +112,15 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
     let port = port.unwrap_or_else(config::port);
     let dir = config::data_dir();
     let token = config::ensure_token()?;
+    // One collector per data directory: two would both append to the log, and one's checkpoint
+    // would rotate the file under the other. The OS releases the lock when the process exits.
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("lock"))?;
+    if lock.try_lock().is_err() {
+        return Err(std::io::Error::other(format!(
+            "another workflowlive is already running for {} — stop it first",
+            dir.display()
+        )));
+    }
     let (mut state, rep) = Store::replay(&dir);
     state.prune(now_us(), SESSION_RETENTION_US);
     let store = Store::open(&dir, LOG_MAX_BYTES)?;
@@ -122,6 +134,7 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
         projects.iter().flat_map(|p| &p.initiatives).filter(|i| i.active).count()
     );
     let (tx, _) = broadcast::channel(16);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let app: Shared = Arc::new(App {
         state: Mutex::new(state),
         store: Mutex::new(store),
@@ -129,6 +142,7 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
         tx,
         token,
         port,
+        shutdown: shutdown_rx,
     });
 
     // Backlog rescan: cheap stat/read of a few dozen files; broadcast only on change.
@@ -169,13 +183,32 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     eprintln!("workflowlive: http://127.0.0.1:{port}");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+    let mut sig_rx = shutdown_tx.subscribe();
+    let server = axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            let _ = sig_rx.wait_for(|v| *v).await;
         })
-        .await?;
+        .into_future();
+    let signal = async {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => {}
+        }
+    };
+    tokio::pin!(server);
+    tokio::select! {
+        r = &mut server => r?,
+        _ = signal => {
+            let _ = shutdown_tx.send(true); // ends SSE streams, stops accepting
+            // Bounded: never hang on a client that keeps a connection open.
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut server).await;
+        }
+    }
     let st = app.state.lock().unwrap();
     let _ = app.store.lock().unwrap().checkpoint(&st);
+    eprintln!("workflowlive: stopped (state checkpointed)");
+    drop(lock);
     Ok(())
 }
 
@@ -286,8 +319,13 @@ async fn stream(Ax(app): Ax<Shared>, h: HeaderMap) -> Response {
     if !host_ok(&h, app.port) {
         return err(StatusCode::MISDIRECTED_REQUEST, "bad host");
     }
-    let rx = BroadcastStream::new(app.tx.subscribe());
-    let s = rx.map(|_| Ok::<_, std::convert::Infallible>(SseEvent::default().event("changed").data("1")));
+    // Change notifications, ended by the shutdown flag so a graceful stop never waits on browsers.
+    let changes = BroadcastStream::new(app.tx.subscribe()).map(|_| true);
+    let stop = WatchStream::new(app.shutdown.clone()).filter(|v| *v).map(|_| false);
+    let s = changes
+        .merge(stop)
+        .take_while(|keep| *keep)
+        .map(|_| Ok::<_, std::convert::Infallible>(SseEvent::default().event("changed").data("1")));
     Sse::new(s).keep_alive(KeepAlive::new().interval(Duration::from_secs(20))).into_response()
 }
 

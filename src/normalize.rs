@@ -50,7 +50,15 @@ pub fn normalize(provider: Provider, raw: &Value, wo_env: Option<String>, ts_us:
         ("UserPromptSubmit", _) => Kind::PromptSubmit,
         ("Stop", _) => Kind::Stop,
         ("SessionEnd", _) => Kind::SessionEnd { reason: s(raw, "reason").map(str::to_string) },
-        ("Notification", _) | ("PermissionRequest", _) => Kind::WaitingInput,
+        // Claude 2.1.332 notification_type: permission_prompt | idle_prompt | elicitation_dialog | auth_success
+        ("Notification", _) => match s(raw, "notification_type").unwrap_or("") {
+            "idle_prompt" => Kind::Stop, // "Claude is waiting for your input": the turn is over
+            "permission_prompt" => Kind::WaitingInput { reason: Some("permission".into()) },
+            "elicitation_dialog" => Kind::WaitingInput { reason: Some("question".into()) },
+            "" => Kind::WaitingInput { reason: None },
+            _ => return None, // e.g. auth_success: nothing to show
+        },
+        ("PermissionRequest", _) => Kind::WaitingInput { reason: Some("permission".into()) },
 
         // Claude incremental task tools.
         ("PostToolUse", "TaskCreate") => {
@@ -215,6 +223,14 @@ mod tests {
         let raw = json!({"session_id":"01a2","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"cat secret.txt"}});
         let e = normalize(Provider::Codex, &raw, None, 9).unwrap();
         assert_eq!(e.kind, Kind::Activity { tool: "Bash".into() });
+    }
+
+    #[test]
+    fn notification_types_are_distinguished() {
+        let note = |t: &str| n(json!({"session_id":"s","hook_event_name":"Notification","message":"x","notification_type":t}));
+        assert_eq!(note("idle_prompt").unwrap().kind, Kind::Stop);
+        assert_eq!(note("permission_prompt").unwrap().kind, Kind::WaitingInput { reason: Some("permission".into()) });
+        assert!(note("auth_success").is_none());
     }
 
     #[test]
