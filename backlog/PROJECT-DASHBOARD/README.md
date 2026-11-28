@@ -21,7 +21,7 @@ WorkFlow Live stays outside CodeOS governance. These WOs carry no Codeos gate li
 
 ## Execution order
 
-P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10. P2 and P5 can also proceed independently. `After` is planning order only.
+P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10 → P11. P2 and P5 can also proceed independently. `After` is planning order only.
 
 ## Work orders
 
@@ -37,6 +37,7 @@ P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10. 
 | [WO-P8](WO-P8-resume-continuity.md) | PRODUCT | Resume continuity (only if P1 finds a defect) | P1 | CLOSED (not required) |
 | [WO-P9](WO-P9-multi-project-soak.md) | OPS | Multi-project soak | P1–P8 | PENDING |
 | [WO-P10](WO-P10-codex-live-run.md) | HUMAN+OPS | Codex live run | P6, 2026-12-02 | PENDING |
+| [WO-P11](WO-P11-agent-declared-wo.md) | PRODUCT | Agent-declared work order (`wfl wo`) | P9 | PENDING |
 
 This table is the only place WO status is kept, and front matter must match it.
 
