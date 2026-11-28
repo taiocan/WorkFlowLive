@@ -67,7 +67,7 @@ wfl-hook uninstall-claude /home/rimo/projects/EvidenceAtlas  # removes only our 
 - Installing also registers the project. Uninstalling unregisters it once neither Claude's nor Codex's hooks remain. Concurrent installs are serialized by a lock, and the registry is replaced atomically.
 - The installer keeps all existing settings and hooks and writes a `.wfl-backup` copy first. If the file isn't git-ignored, the installer adds it to the repo-local `.git/info/exclude`, so the project's `git status` stays clean and nothing committed changes.
 - `--enable-task-tools` sets `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` for the project. Claude Code 2.1.332 ships with its task tools **off**, even in interactive sessions, so without this flag Claude sessions show as unstructured. Uninstall removes the setting only if the installer added it.
-- It installs hooks for lifecycle and plan events only: `SessionStart`, `UserPromptSubmit`, `PostToolUse` (TaskCreate/TaskUpdate/TodoWrite), `TaskCreated`, `TaskCompleted`, `Notification`, `Stop` and `SessionEnd`.
+- It installs hooks for `SessionStart`, `UserPromptSubmit`, `PostToolUse` (TaskCreate/TaskUpdate/TodoWrite, plus Bash to observe `wfl wo` and `wfl progress`; other commands give tool-name activity only), `TaskCreated`, `TaskCompleted`, `Notification`, `Stop` and `SessionEnd`.
 - The hooks are **synchronous** (~2 ms each, capped at 155 ms). Claude kills async hooks when a session exits, which lost final events. With sync hooks, 3 of 3 normal exits delivered `SessionEnd`.
 
 ## Connect Codex (project-level)
@@ -87,6 +87,8 @@ To link a session to a work order, start the agent with `WFL_WORK_ORDER=WO-B1 cl
 3. Otherwise the session is unassigned. The dashboard can assign it manually.
 
 A conflicting ID is flagged, and the existing link is never switched silently.
+
+**Switching WO within a session (optional).** When the agent runs `wfl wo WO-B2`, the session splits by time. The earlier segment stays under its WO, and new work appears under WO-B2. A dashboard Assign corrects one segment and always wins. See `docs/wo-declaration-convention.md`.
 
 ## What the dashboard does and does not claim
 

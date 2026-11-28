@@ -105,6 +105,13 @@ pub fn normalize(provider: Provider, raw: &Value, wo_env: Option<String>, ts_us:
             };
             Kind::PlanSnapshot { steps: steps_from(obj.get("plan")?, &["step", "content"])? }
         }
+        // `wfl wo ...` declaration (WO-P11): only the parsed reference is kept, never the command.
+        // (A command that also runs `wfl progress` reports only the declaration.)
+        ("PostToolUse", "Bash") | ("PostToolUse", "exec_command") | ("PostToolUse", "shell")
+            if s(input, "command").and_then(progress::find_wo_in_command).is_some() =>
+        {
+            Kind::DeclareWo { wo: progress::find_wo_in_command(s(input, "command").unwrap_or_default())? }
+        }
         // Progress convention: `wfl progress ...` observed in a shell command. Only the parsed
         // step labels are kept; the command text itself is never retained.
         ("PostToolUse", "Bash") | ("PostToolUse", "exec_command") | ("PostToolUse", "shell")
@@ -223,6 +230,17 @@ mod tests {
         let raw = json!({"session_id":"01a2","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"cat secret.txt"}});
         let e = normalize(Provider::Codex, &raw, None, 9).unwrap();
         assert_eq!(e.kind, Kind::Activity { tool: "Bash".into() });
+    }
+
+    #[test]
+    fn wo_declaration_from_bash_keeps_no_command_text() {
+        let raw = json!({"session_id":"s","hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"t1",
+            "tool_input":{"command":"wfl wo WO-B2 && echo secret-token"}});
+        let e = n(raw).unwrap();
+        assert_eq!(e.kind, Kind::DeclareWo { wo: Some("WO-B2".into()) });
+        assert!(!serde_json::to_string(&e).unwrap().contains("secret"));
+        let e = n(json!({"session_id":"s","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"wfl wo --none"}})).unwrap();
+        assert_eq!(e.kind, Kind::DeclareWo { wo: None });
     }
 
     #[test]

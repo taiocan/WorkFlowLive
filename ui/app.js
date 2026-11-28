@@ -36,20 +36,37 @@ const LIVENESS = {
 const PROVIDER = { claude: 'Claude Code', codex: 'Codex', sim: 'Simulator' };
 const BLOCK = { pending: '○ Pending', in_progress: '● Reported in progress', completed: '✓ Reported complete', blocked: '◐ Reported blocked', unknown: '◌ Last known state (session not live)' };
 
+const SOURCE = { env: 'WFL_WORK_ORDER', plan: 'plan', manual: 'manual assignment', agent: 'agent declaration' };
+const hhmm = us => new Date(us / 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+// A closed execution segment (the agent switched work order with `wfl wo`).
+const closedSegment = s => !!(s.segment && s.segment.end_us);
+
 function sessionMeta(s, withUnassign) {
   const m = el('div', 'sess-meta');
   m.append(el('span', '', PROVIDER[s.provider] || s.provider), el('span', '', '·'));
-  let [label, cls] = LIVENESS[s.liveness] || [s.liveness, ''];
-  if (s.liveness === 'waiting_input' && s.waiting_reason === 'permission') label = 'Waiting for your permission';
-  if (s.liveness === 'waiting_input' && s.waiting_reason === 'question') label = 'Waiting for your answer';
-  m.append(el('span', cls, label), el('span', '', '·'), el('span', '', 'last event ' + ago(s.last_seen_us)));
+  if (closedSegment(s)) {
+    // Not the session's state: this part of it ended when the agent switched.
+    m.append(el('span', '', 'Segment ended · ' + (s.segment.ended_by || 'switched') + ' at ' + hhmm(s.segment.end_us)));
+  } else {
+    let [label, cls] = LIVENESS[s.liveness] || [s.liveness, ''];
+    if (s.liveness === 'waiting_input' && s.waiting_reason === 'permission') label = 'Waiting for your permission';
+    if (s.liveness === 'waiting_input' && s.waiting_reason === 'question') label = 'Waiting for your answer';
+    m.append(el('span', cls, label), el('span', '', '·'), el('span', '', 'last event ' + ago(s.last_seen_us)));
+  }
   if (s.reported_complete) m.append(el('span', '', '·'), el('span', 'done', 'all tasks reported complete'));
-  if (s.assoc_source) m.append(el('span', 'chip', 'linked via ' + s.assoc_source));
+  if (s.assoc_source) m.append(el('span', 'chip', 'linked via ' + (SOURCE[s.assoc_source] || s.assoc_source)));
   m.append(el('span', 'chip', s.session_short));
+  if (s.segment) {
+    const g = s.segment;
+    const range = hhmm(g.start_us) + '–' + (g.end_us ? hhmm(g.end_us) : 'now');
+    const chip = el('span', 'chip', 'segment ' + (g.index + 1) + '/' + g.count + ' · ' + range);
+    chip.title = (g.started_by ? g.started_by + '. ' : '') + 'Same agent session; the agent switched work order with `wfl wo`.';
+    m.append(chip);
+  }
   if (withUnassign) {
     const b = el('button', 'link', 'unlink');
-    b.title = 'Remove this session from the work order';
-    b.onclick = () => assign(s.key, null);
+    b.title = s.segment ? 'Remove this segment from the work order' : 'Remove this session from the work order';
+    b.onclick = () => assign(s.key, null, s.segment_start);
     m.append(b);
   }
   return m;
@@ -64,7 +81,8 @@ function track(s) {
     if (i) t.append(el('div', 'connector'));
     const waiting = b.status === 'in_progress' && s.liveness === 'waiting_input';
     const step = el('div', 'step ' + b.status + (waiting ? ' waiting' : ''));
-    step.append(el('div', 'label', b.label), el('div', 'status', waiting ? '◐ Waiting for input' : BLOCK[b.status]));
+    const text = waiting ? '◐ Waiting for input' : b.status === 'unknown' && closedSegment(s) ? '◌ Last reported state (segment ended)' : BLOCK[b.status];
+    step.append(el('div', 'label', b.label), el('div', 'status', text));
     t.append(step);
   });
   return t;
@@ -222,7 +240,7 @@ function render() {
       sel.append(opt);
     }
     const btn = el('button', '', 'Assign');
-    btn.onclick = () => { if (sel.value) assign(s.key, sel.value); };
+    btn.onclick = () => { if (sel.value) assign(s.key, sel.value, s.segment_start); };
     a.append(sel, btn);
     right.append(a);
     row.append(info, right);
@@ -230,11 +248,11 @@ function render() {
   }
 }
 
-async function assign(session, wo) {
+async function assign(session, wo, segment) {
   const r = await fetch('/assign', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
-    body: JSON.stringify({ project: PID, session, wo }),
+    body: JSON.stringify({ project: PID, session, wo, segment: segment || null }),
   });
   if (!r.ok) alert('Assignment failed: ' + (await r.text()));
   refresh();

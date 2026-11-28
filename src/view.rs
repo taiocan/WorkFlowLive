@@ -4,7 +4,7 @@
 use crate::backlog::{Project, WoKey};
 use crate::event::TaskStatus;
 use crate::spool::{self, Loss};
-use crate::state::{associate, liveness, Association, Liveness, Session, State, WoIndex};
+use crate::state::{associate_segment, liveness, Association, Liveness, Segment, Session, State, WoIndex};
 use serde::Serialize;
 
 pub struct Backlog<'a>(pub &'a [Project]);
@@ -53,6 +53,33 @@ pub struct SessionView {
     /// Present means: this session's history is incomplete.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lost: Option<Loss>,
+    /// Start of the execution segment this view shows (0 = the first); Assign/unlink act on it.
+    pub segment_start: u64,
+    /// Present when the agent split the session into several segments (`wfl wo`, WO-P11).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment: Option<SegmentView>,
+}
+
+#[derive(Serialize)]
+pub struct SegmentView {
+    pub index: usize,
+    pub count: usize,
+    pub start_us: u64,
+    /// None while this is the current segment.
+    pub end_us: Option<u64>,
+    /// "agent declared WO-B2" — how this segment began (None for the first).
+    pub started_by: Option<String>,
+    /// "switched to WO-B2" — how it ended (None while current).
+    pub ended_by: Option<String>,
+}
+
+fn declared_text(d: &Option<String>) -> String {
+    d.as_deref().map(|w| format!("agent declared {w}")).unwrap_or_else(|| "agent declared no work order".into())
+}
+
+/// Last activity of a segment: a closed one ends at its switch, the current one at the last event.
+fn segment_activity(s: &Session, seg: &Segment) -> u64 {
+    seg.end.unwrap_or(s.last_ts)
 }
 
 #[derive(Serialize)]
@@ -92,22 +119,24 @@ pub fn history(p: &Project, state: &State, loss: &spool::Stats, now_us: u64, wo:
     let idx = Backlog(projects);
     let key = WoKey::parse(wo).filter(|k| k.repo == p.repo && idx.exists(k))?;
     let key = key.as_string();
-    let mut found: Vec<(u64, &Session)> = state
-        .sessions
-        .values()
-        .filter(|s| s.repo.as_deref() == Some(p.repo.as_str()) && s.last_ts < before)
-        .filter(|s| matches!(associate(s, &idx).0, Association::Assigned { ref wo, .. } if *wo == key))
-        .map(|s| (s.last_ts, s))
-        .collect();
-    found.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+    let mut found: Vec<(u64, &Session, Segment)> = Vec::new();
+    for s in state.sessions.values().filter(|s| s.repo.as_deref() == Some(p.repo.as_str())) {
+        for seg in s.segments() {
+            let at = segment_activity(s, &seg);
+            if at < before && matches!(associate_segment(s, &seg, &idx).0, Association::Assigned { ref wo, .. } if *wo == key) {
+                found.push((at, s, seg));
+            }
+        }
+    }
+    found.sort_by_key(|(t, _, _)| std::cmp::Reverse(*t));
     let limit = limit.clamp(1, MAX_HISTORY_PAGE);
     let more = found.len() > limit;
     let sessions: Vec<SessionView> = found
         .iter()
         .take(limit)
-        .map(|(_, s)| {
-            let (assoc, conflict) = associate(s, &idx);
-            let mut v = session_view(s, &assoc, conflict, now_us);
+        .map(|(_, s, seg)| {
+            let (assoc, conflict) = associate_segment(s, seg, &idx);
+            let mut v = session_view(s, seg, &assoc, conflict, now_us);
             v.lost = loss.session(&v.key);
             v
         })
@@ -216,11 +245,24 @@ pub fn project(p: &Project, state: &State, loss: &spool::Stats, now_us: u64) -> 
     v
 }
 
-fn session_view(s: &Session, assoc: &Association, conflict: Option<String>, now: u64) -> SessionView {
+fn session_view(s: &Session, seg: &Segment, assoc: &Association, conflict: Option<String>, now: u64) -> SessionView {
     let live = liveness(s, now);
-    let stale = matches!(live, Liveness::Disconnected | Liveness::Ended);
+    // A closed segment's "in progress"/"blocked" is only its last reported state.
+    let stale = matches!(live, Liveness::Disconnected | Liveness::Ended) || seg.end.is_some();
+    let all = s.segments();
+    let segment = (all.len() > 1).then(|| SegmentView {
+        index: seg.index,
+        count: all.len(),
+        start_us: if seg.start == 0 { s.first_ts } else { seg.start },
+        end_us: seg.end,
+        started_by: seg.declared.as_ref().map(declared_text),
+        ended_by: all.get(seg.index + 1).and_then(|n| n.declared.as_ref()).map(|d| match d {
+            Some(w) => format!("switched to {w}"),
+            None => "agent declared no work order".into(),
+        }),
+    });
     let blocks: Vec<BlockView> = s
-        .visible_tasks()
+        .tasks_in(seg)
         .map(|t| BlockView {
             label: t.label.clone().unwrap_or_else(|| format!("Task {}", t.id)),
             status: match t.status {
@@ -244,7 +286,7 @@ fn session_view(s: &Session, assoc: &Association, conflict: Option<String>, now:
         provider: s.provider.as_str(),
         session_short: s.session_id.chars().take(8).collect(),
         liveness: live,
-        last_seen_us: s.last_ts,
+        last_seen_us: segment_activity(s, seg),
         last_tool: s.last_tool.clone(),
         waiting_reason: s.waiting_reason.clone(),
         assoc_source: src,
@@ -254,6 +296,8 @@ fn session_view(s: &Session, assoc: &Association, conflict: Option<String>, now:
         blocks,
         reported_complete,
         lost: None,
+        segment_start: seg.start,
+        segment,
     }
 }
 
@@ -275,13 +319,16 @@ pub fn build(projects: &[Project], state: &State, now_us: u64) -> View {
             }
             continue;
         }
-        let (assoc, conflict) = associate(s, &idx);
-        let sv = session_view(s, &assoc, conflict, now_us);
-        match &assoc {
-            Association::Assigned { wo, .. } => by_wo.entry(wo.clone()).or_default().push((s.last_ts, sv)),
-            Association::Unassigned { .. } => {
-                if now_us.saturating_sub(s.last_ts) <= UNASSIGNED_WINDOW_US {
-                    unassigned.push(sv)
+        for seg in s.segments() {
+            let (assoc, conflict) = associate_segment(s, &seg, &idx);
+            let at = segment_activity(s, &seg);
+            let sv = session_view(s, &seg, &assoc, conflict, now_us);
+            match &assoc {
+                Association::Assigned { wo, .. } => by_wo.entry(wo.clone()).or_default().push((at, sv)),
+                Association::Unassigned { .. } => {
+                    if now_us.saturating_sub(at) <= UNASSIGNED_WINDOW_US {
+                        unassigned.push(sv)
+                    }
                 }
             }
         }
@@ -531,5 +578,162 @@ mod tests {
         let ids: Vec<_> = h.sessions.iter().map(|s| s.session_short.as_str()).collect();
         assert_eq!(ids, ["s7", "s6", "s5", "s4", "s3", "s2"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----- WO-P11: agent-declared work order, split by time ---------------------------------
+    fn apply(st: &mut State, sid: &str, ts: u64, kind: Kind) {
+        let mut e = ev_at(sid, A, None, ts);
+        e.event_id = format!("{sid}-{ts}-{}", serde_json::to_string(&kind).unwrap().len());
+        e.kind = kind;
+        st.apply(&e);
+    }
+    fn task(id: &str, label: &str, status: Option<crate::event::TaskStatus>) -> Kind {
+        Kind::TaskUpsert { task_id: id.into(), subject: Some(label.into()), status }
+    }
+    fn declare(wo: Option<&str>) -> Kind {
+        Kind::DeclareWo { wo: wo.map(Into::into) }
+    }
+    /// (label, status) of the sessions shown for one WO, as "S1:completed,S2:unknown".
+    fn row(v: &View, wo: &str) -> Vec<(String, Option<&'static str>, String)> {
+        let w = v.projects[0].initiatives[0].work_orders.iter().find(|w| w.id == wo).unwrap();
+        w.sessions
+            .iter()
+            .map(|s| {
+                let blocks: Vec<String> = s.blocks.iter().map(|b| format!("{}:{}", b.label, b.status)).collect();
+                (s.session_short.clone(), s.assoc_source, blocks.join(","))
+            })
+            .collect()
+    }
+    fn wkey(wo: &str) -> String {
+        WoKey { repo: A.into(), initiative: "INIT".into(), wo: wo.into() }.as_string()
+    }
+    use crate::event::TaskStatus as T;
+
+    #[test]
+    fn declaration_splits_the_session_and_late_updates_stay_in_their_segment() {
+        let p = project_wos(A, &["WO-1", "WO-2"]);
+        let mut st = State::default();
+        start_at(&mut st, "sx", A, Some("WO-1"), 1_000);
+        apply(&mut st, "sx", 2_000, task("1", "Read", Some(T::Completed)));
+        apply(&mut st, "sx", 3_000, task("2", "Draft", Some(T::InProgress)));
+        apply(&mut st, "sx", 5_000, declare(Some("WO-2")));
+        apply(&mut st, "sx", 6_000, task("3", "Extract", Some(T::InProgress)));
+        // A late update to a WO-1 task arrives after the switch: it stays with WO-1.
+        apply(&mut st, "sx", 7_000, Kind::TaskUpsert { task_id: "2".into(), subject: None, status: Some(T::Completed) });
+        let v = super::project(&p, &st, &spool::Stats::default(), 8_000);
+        assert_eq!(row(&v, "WO-1"), [("sx".to_string(), Some("env"), "Read:completed,Draft:completed".to_string())]);
+        assert_eq!(row(&v, "WO-2"), [("sx".to_string(), Some("agent"), "Extract:in_progress".to_string())]);
+        let w1 = &v.projects[0].initiatives[0].work_orders[0].sessions[0];
+        let seg = w1.segment.as_ref().unwrap();
+        assert_eq!((seg.index, seg.count, seg.end_us, seg.ended_by.as_deref()), (0, 2, Some(5_000), Some("switched to WO-2")));
+        // A block still "in progress" in a closed segment is only its last reported state.
+        apply(&mut st, "sx", 9_000, task("4", "Late", None)); // created now → WO-2
+        apply(&mut st, "sx", 9_500, Kind::TaskUpsert { task_id: "2".into(), subject: None, status: Some(T::InProgress) });
+        let v = super::project(&p, &st, &spool::Stats::default(), 10_000);
+        assert_eq!(row(&v, "WO-1")[0].2, "Read:completed,Draft:unknown");
+        assert_eq!(row(&v, "WO-2")[0].2, "Extract:in_progress,Late:pending");
+    }
+
+    #[test]
+    fn manual_correction_applies_to_its_segment_only() {
+        let p = project_wos(A, &["WO-1", "WO-2", "WO-3"]);
+        let mut st = State::default();
+        start_at(&mut st, "sm", A, Some("WO-1"), 1_000);
+        apply(&mut st, "sm", 2_000, task("1", "A", None));
+        apply(&mut st, "sm", 5_000, declare(Some("WO-2")));
+        apply(&mut st, "sm", 6_000, task("2", "B", None));
+        apply(&mut st, "sm", 7_000, Kind::Assign { wo: Some(wkey("WO-3")), segment: Some(5_000) });
+        let v = super::project(&p, &st, &spool::Stats::default(), 8_000);
+        assert_eq!(row(&v, "WO-1")[0].2, "A:pending", "first segment untouched");
+        assert!(row(&v, "WO-2").is_empty());
+        assert_eq!(row(&v, "WO-3"), [("sm".to_string(), Some("manual"), "B:pending".to_string())]);
+        // A later declaration does not undo the correction of the earlier segment.
+        apply(&mut st, "sm", 7_500, declare(Some("WO-1")));
+        apply(&mut st, "sm", 7_600, Kind::Assign { wo: None, segment: None }); // unlink the first segment
+        let v = super::project(&p, &st, &spool::Stats::default(), 8_000);
+        assert_eq!(row(&v, "WO-3")[0].2, "B:pending");
+        assert_eq!(row(&v, "WO-1").iter().map(|r| r.1).collect::<Vec<_>>(), [Some("agent")], "only the new WO-1 segment");
+        assert_eq!(v.unassigned.iter().map(|s| (s.segment_start, s.unassigned_reason.as_deref())).collect::<Vec<_>>(), [(0, Some("manually unassigned"))]);
+    }
+
+    #[test]
+    fn manual_assignment_does_not_block_a_later_declared_transition() {
+        let p = project_wos(A, &["WO-1", "WO-2", "WO-3"]);
+        let mut st = State::default();
+        start_at(&mut st, "st", A, None, 1_000);
+        apply(&mut st, "st", 2_000, task("1", "A", None));
+        // The user links the session (its current segment) by hand…
+        apply(&mut st, "st", 3_000, Kind::Assign { wo: Some(wkey("WO-1")), segment: None });
+        // …and the agent later switches on purpose.
+        apply(&mut st, "st", 4_000, declare(Some("WO-2")));
+        apply(&mut st, "st", 5_000, task("2", "B", None));
+        let v = super::project(&p, &st, &spool::Stats::default(), 6_000);
+        assert_eq!(row(&v, "WO-1"), [("st".to_string(), Some("manual"), "A:pending".to_string())]);
+        assert_eq!(row(&v, "WO-2"), [("st".to_string(), Some("agent"), "B:pending".to_string())]);
+        // Correcting the new segment by hand, then another switch: the switch still takes effect.
+        apply(&mut st, "st", 6_000, Kind::Assign { wo: Some(wkey("WO-3")), segment: Some(4_000) });
+        apply(&mut st, "st", 7_000, declare(Some("WO-1")));
+        apply(&mut st, "st", 8_000, task("3", "C", None));
+        let v = super::project(&p, &st, &spool::Stats::default(), 9_000);
+        assert_eq!(row(&v, "WO-3")[0].1, Some("manual"));
+        assert_eq!(row(&v, "WO-1").iter().map(|r| (r.1, r.2.as_str())).collect::<Vec<_>>(), [(Some("agent"), "C:pending"), (Some("manual"), "A:pending")]);
+    }
+
+    #[test]
+    fn unresolvable_or_empty_declarations_leave_their_segment_unassigned() {
+        let p = project_wos(A, &["WO-1"]);
+        let other = "/nonexistent-wfl/b";
+        let mut st = State::default();
+        start_at(&mut st, "su", A, Some("WO-1"), 1_000);
+        apply(&mut st, "su", 2_000, declare(Some("WO-ZZ")));
+        apply(&mut st, "su", 3_000, declare(None));
+        apply(&mut st, "su", 4_000, declare(Some("WO-1"))); // back: a new segment
+        let v = super::project(&p, &st, &spool::Stats::default(), 5_000);
+        let reasons: Vec<_> = v.unassigned.iter().map(|s| (s.unassigned_reason.clone().unwrap(), s.conflict.is_some())).collect();
+        assert_eq!(reasons.len(), 2);
+        assert!(reasons.iter().any(|(r, c)| r.starts_with("agent declared WO-ZZ: ") && *c), "{reasons:?}");
+        assert!(reasons.iter().any(|(r, c)| r == "agent declared no work order" && !*c), "{reasons:?}");
+        assert_eq!(row(&v, "WO-1").len(), 2, "first and last segment");
+        // Isolation: a WO that exists only in another project resolves to nothing here.
+        let mut st2 = State::default();
+        start_at(&mut st2, "si", A, Some("WO-1"), 1_000);
+        apply(&mut st2, "si", 2_000, declare(Some("WO-9")));
+        let both = [p.clone(), project_wos(other, &["WO-9"])];
+        let v = build(&both, &st2, 3_000);
+        assert!(v.unassigned.iter().any(|s| s.unassigned_reason.as_deref().is_some_and(|r| r.starts_with("agent declared WO-9"))));
+    }
+
+    #[test]
+    fn segments_take_their_true_place_in_time_and_survive_replay() {
+        let p = project_wos(A, &["WO-1", "WO-2", "WO-3"]);
+        let mut st = State::default();
+        start_at(&mut st, "so", A, Some("WO-1"), 1_000);
+        apply(&mut st, "so", 6_000, task("3", "After", None));
+        apply(&mut st, "so", 2_000, task("1", "Before", None));
+        apply(&mut st, "so", 5_000, declare(Some("WO-2"))); // delivered late (e.g. from the spool)
+        apply(&mut st, "so", 4_000, declare(Some("WO-3"))); // even later, but older
+        apply(&mut st, "so", 4_500, task("2", "Middle", None));
+        apply(&mut st, "so", 5_500, declare(Some("WO-2"))); // same WO again: no new segment
+        let check = |st: &State| {
+            let v = super::project(&p, st, &spool::Stats::default(), 9_000);
+            (row(&v, "WO-1")[0].2.clone(), row(&v, "WO-3")[0].2.clone(), row(&v, "WO-2")[0].2.clone())
+        };
+        let expect = ("Before:pending".to_string(), "Middle:pending".to_string(), "After:pending".to_string());
+        assert_eq!(check(&st), expect);
+        assert_eq!(st.sessions["claude:so"].segments().len(), 3);
+        let back: State = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert_eq!(check(&back), expect, "checkpoint round-trip");
+    }
+
+    #[test]
+    fn evicting_a_split_session_is_recorded_for_every_wo_it_touched() {
+        let p = project_wos(A, &["WO-1", "WO-2"]);
+        let mut st = State::default();
+        start_at(&mut st, "e1", A, Some("WO-1"), 1_000);
+        apply(&mut st, "e1", 2_000, declare(Some("WO-2")));
+        start_at(&mut st, "e2", A, Some("WO-1"), 3_000);
+        st.prune_with_cap(4_000, DAY, &Backlog(std::slice::from_ref(&p)), 1);
+        assert!(!st.sessions.contains_key("claude:e1"));
+        assert_eq!((st.evicted_for(&wkey("WO-1")).0, st.evicted_for(&wkey("WO-2")).0), (1, 1));
     }
 }

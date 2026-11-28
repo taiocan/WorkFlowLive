@@ -111,7 +111,16 @@ pub enum Kind {
         reason: Option<String>,
     },
     /// Manual association made in the dashboard. `wo` is a `WoKey::as_string`, or None to clear.
+    /// `segment` is the start time of the execution segment it corrects (None = the first).
     Assign {
+        #[serde(default)]
+        wo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        segment: Option<u64>,
+    },
+    /// `wfl wo` convention: the agent declares the work order it works on from now on
+    /// (`None` = no work order). Starts a new execution segment (WO-P11).
+    DeclareWo {
         #[serde(default)]
         wo: Option<String>,
     },
@@ -231,10 +240,17 @@ impl Event {
                     *r = clean_label(r);
                 }
             }
-            Kind::Assign { wo } => {
+            Kind::Assign { wo, .. } => {
                 if let Some(w) = wo {
                     if w.len() > 4096 {
                         return Err("bad wo");
+                    }
+                }
+            }
+            Kind::DeclareWo { wo } => {
+                if let Some(w) = wo {
+                    if !crate::progress::valid_wo_ref(w) {
+                        return Err("bad work-order reference");
                     }
                 }
             }

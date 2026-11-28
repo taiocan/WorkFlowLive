@@ -702,6 +702,9 @@ struct AssignReq {
     project: String,
     session: String,
     wo: Option<String>,
+    /// Start of the execution segment being corrected (WO-P11); absent = the first segment.
+    #[serde(default)]
+    segment: Option<u64>,
 }
 
 async fn post_assign(Ax(app): Ax<Shared>, h: HeaderMap, body: Bytes) -> Response {
@@ -715,9 +718,15 @@ async fn post_assign(Ax(app): Ax<Shared>, h: HeaderMap, body: Bytes) -> Response
     };
     let Some(project) = find_project(&app, &req.project) else { return not_found() };
     // A session of another (or no) project is reported exactly like a missing one.
-    let in_project = app.state.lock().unwrap().sessions.get(&req.session).is_some_and(|s| s.repo.as_deref() == Some(project.repo.as_str()));
+    let (in_project, has_segment) = app.state.lock().unwrap().sessions.get(&req.session).map_or((false, false), |s| {
+        let starts: Vec<u64> = s.segments().iter().map(|g| g.start).collect();
+        (s.repo.as_deref() == Some(project.repo.as_str()), req.segment.is_none_or(|g| starts.contains(&g)))
+    });
     if !in_project {
         return err(StatusCode::NOT_FOUND, "unknown session");
+    }
+    if !has_segment {
+        return err(StatusCode::NOT_FOUND, "unknown segment");
     }
     if let Some(w) = &req.wo {
         let ok = WoKey::parse(w).is_some_and(|k| k.repo == project.repo && view::Backlog(std::slice::from_ref(&project)).exists(&k));
@@ -736,7 +745,7 @@ async fn post_assign(Ax(app): Ax<Shared>, h: HeaderMap, body: Bytes) -> Response
         wo_env: None,
         agent_pid: None,
         agent_start: None,
-        kind: Kind::Assign { wo: req.wo },
+        kind: Kind::Assign { wo: req.wo, segment: req.segment.filter(|g| *g != 0) },
     };
     match ingest(&app, e) {
         Ok(_) => StatusCode::ACCEPTED.into_response(),

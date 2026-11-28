@@ -169,6 +169,54 @@ pub fn find_in_command(command: &str) -> Option<ProgressCmd> {
     found.then_some(merged)
 }
 
+pub const WO_USAGE: &str = "usage:\n  wfl wo WO-B2            (or INITIATIVE/WO-B2)\n  wfl wo --none";
+
+/// A work-order reference as an agent may declare it: `WO-B2` or `INITIATIVE/WO-B2`.
+pub fn valid_wo_ref(r: &str) -> bool {
+    let (init, wo) = match r.split_once('/') {
+        Some((i, w)) => (Some(i), w),
+        None => (None, r),
+    };
+    let init_ok = init.is_none_or(|i| !i.is_empty() && i.len() <= 64 && i.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')));
+    init_ok && wo.len() <= 32 && crate::backlog::wo_id_at(wo).as_deref() == Some(wo)
+}
+
+/// Parse the arguments after `wfl wo`: `Some(ref)` or `None` for `--none`.
+pub fn parse_wo_args(args: &[String]) -> Result<Option<String>, String> {
+    match args {
+        [a] if a == "--none" => Ok(None),
+        [a] if valid_wo_ref(a) => Ok(Some(a.clone())),
+        [a] => Err(format!("'{a}' is not a work-order id (e.g. WO-B2 or BASELINE/WO-B2)")),
+        _ => Err("expected exactly one work-order id or --none".into()),
+    }
+}
+
+/// Find `wfl wo ...` invocations at command starts; the last valid one wins.
+/// `None` = no declaration in this command; `Some(None)` = `wfl wo --none`.
+pub fn find_wo_in_command(command: &str) -> Option<Option<String>> {
+    if !command.contains("wfl") || !command.contains("wo") {
+        return None; // fast path
+    }
+    let words = split_words(command);
+    let mut found = None;
+    let mut i = 0;
+    while i + 1 < words.len() {
+        let w = &words[i];
+        let base = w.rsplit('/').next().unwrap_or(w);
+        let at_cmd_start = i == 0 || is_op(&words[i - 1]);
+        if at_cmd_start && base == "wfl" && words[i + 1] == "wo" {
+            let end = words[i + 2..].iter().position(|w| is_op(w)).map(|p| i + 2 + p).unwrap_or(words.len());
+            if let Ok(d) = parse_wo_args(&words[i + 2..end]) {
+                found = Some(d);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
 /// Stable task id for a step label: same text (case/space-insensitive) → same id.
 pub fn step_id(label: &str) -> String {
     let norm: String = label.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
@@ -207,6 +255,20 @@ mod tests {
         assert!(find_in_command("echo wfl progress --step A --status done").is_none(), "not at command start");
         assert!(find_in_command("grep 'wfl progress' README.md").is_none());
         assert!(find_in_command("wfl progress --step A --status nonsense").is_none());
+    }
+
+    #[test]
+    fn wo_declarations_are_parsed_only_at_command_starts() {
+        assert_eq!(find_wo_in_command("wfl wo WO-B2"), Some(Some("WO-B2".into())));
+        assert_eq!(find_wo_in_command("cd x && /usr/local/bin/wfl wo 'BASELINE/WO-B2'"), Some(Some("BASELINE/WO-B2".into())));
+        assert_eq!(find_wo_in_command("wfl wo --none"), Some(None));
+        assert_eq!(find_wo_in_command("wfl wo WO-B1; wfl wo WO-C1"), Some(Some("WO-C1".into())), "last one wins");
+        assert_eq!(find_wo_in_command("echo wfl wo WO-B2"), None, "not a command start");
+        assert_eq!(find_wo_in_command("wfl wo hello"), None, "not a WO id");
+        assert_eq!(find_wo_in_command("wfl wo ../x/WO-1"), None);
+        assert_eq!(find_wo_in_command("wfl wo WO-B2 extra"), None);
+        assert_eq!(find_wo_in_command("cargo test"), None);
+        assert!(valid_wo_ref("WO-CIF-01") && valid_wo_ref("261126-CIFAST/WO-01") && !valid_wo_ref("WO-") && !valid_wo_ref("/WO-1"));
     }
 
     #[test]

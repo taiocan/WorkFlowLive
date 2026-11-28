@@ -27,6 +27,10 @@ pub struct Task {
     pub ts_label: u64,
     /// Sort key: numeric task id when available, else first-seen time.
     pub order: u64,
+    /// Earliest event time that reported this task. Decides its execution segment (WO-P11):
+    /// a task stays in the segment it was created in, whatever arrives later.
+    #[serde(default)]
+    pub created_ts: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,6 +87,24 @@ pub struct Session {
     /// Last time a prune saw this session linked to a WO in an active initiative (retention, WO-P2).
     #[serde(default)]
     pub ts_active_link: u64,
+    /// Agent declarations (`wfl wo`, WO-P11) in time order: (ts, WO reference, None = no WO).
+    /// Each one that changes the declared WO starts a new execution segment.
+    #[serde(default)]
+    pub declarations: Vec<(u64, Option<String>)>,
+    /// Manual corrections of later segments: segment start → (ts, WO key or None).
+    /// The first segment's correction is `manual` / `ts_manual`.
+    #[serde(default)]
+    pub manual_seg: BTreeMap<u64, (u64, Option<String>)>,
+}
+
+/// One execution segment of a session (WO-P11): from `start` (0 = session start) until the next
+/// declaration (`end`). `declared` is None for the first segment, else what the agent declared.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment {
+    pub index: usize,
+    pub start: u64,
+    pub end: Option<u64>,
+    pub declared: Option<Option<String>>,
 }
 
 impl Session {
@@ -110,6 +132,8 @@ impl Session {
             ts_agent: 0,
             waiting_reason: None,
             ts_active_link: 0,
+            declarations: Vec::new(),
+            manual_seg: BTreeMap::new(),
         }
     }
 
@@ -119,6 +143,26 @@ impl Session {
 
     pub fn visible_tasks(&self) -> impl Iterator<Item = &Task> {
         self.tasks.iter().filter(|t| t.status != TaskStatus::Deleted)
+    }
+
+    /// Execution segments, derived from the declarations. Always at least one.
+    pub fn segments(&self) -> Vec<Segment> {
+        let mut out = vec![Segment { index: 0, start: 0, end: None, declared: None }];
+        for (ts, wo) in &self.declarations {
+            let last = out.last_mut().unwrap();
+            if last.declared.as_ref() == Some(wo) {
+                continue; // same WO declared again: no new segment
+            }
+            last.end = Some(*ts);
+            let index = out.len();
+            out.push(Segment { index, start: *ts, end: None, declared: Some(wo.clone()) });
+        }
+        out
+    }
+
+    /// Visible tasks created within `seg`.
+    pub fn tasks_in<'a>(&'a self, seg: &'a Segment) -> impl Iterator<Item = &'a Task> + 'a {
+        self.visible_tasks().filter(move |t| t.created_ts >= seg.start && seg.end.is_none_or(|e| t.created_ts < e))
     }
 
     /// Leave snapshot mode when incremental reports arrive (newer than the snapshot).
@@ -147,12 +191,14 @@ impl Session {
                     ts_status: 0,
                     ts_label: 0,
                     order,
+                    created_ts: ts,
                 });
                 self.tasks.sort_by_key(|t| t.order);
                 self.tasks.iter().position(|t| t.id == task_id).unwrap()
             }
         };
         let t = &mut self.tasks[idx];
+        t.created_ts = t.created_ts.min(ts); // a creation delivered late still counts from its own time
         if let Some(st) = status {
             if ts >= t.ts_status && !(ts == t.ts_status && t.ts_status != 0 && st == TaskStatus::Pending) {
                 t.status = st;
@@ -296,10 +342,26 @@ impl State {
                     s.ended = Some((ts, reason.clone()));
                 }
             }
-            Kind::Assign { wo } => {
-                if ts >= s.ts_manual {
-                    s.ts_manual = ts;
-                    s.manual = Some(wo.clone());
+            Kind::Assign { wo, segment } => match segment {
+                None | Some(0) => {
+                    if ts >= s.ts_manual {
+                        s.ts_manual = ts;
+                        s.manual = Some(wo.clone());
+                    }
+                }
+                Some(start) => {
+                    if s.manual_seg.get(start).is_none_or(|(t, _)| ts >= *t) {
+                        s.manual_seg.insert(*start, (ts, wo.clone()));
+                    }
+                }
+            },
+            Kind::DeclareWo { wo } => {
+                s.signal(ts, LastSignal::Working);
+                // Kept in time order, so a declaration delivered late takes its true place.
+                let entry = (ts, wo.clone());
+                if !s.declarations.contains(&entry) {
+                    let at = s.declarations.partition_point(|(t, _)| *t <= ts);
+                    s.declarations.insert(at, entry);
                 }
             }
             Kind::PlanSnapshot { steps } => {
@@ -307,7 +369,9 @@ impl State {
                 if ts > s.ts_snapshot {
                     s.ts_snapshot = ts;
                     s.plan_mode = PlanMode::Snapshot;
-                    s.tasks = steps
+                    // A step already in the previous snapshot keeps its creation time (segment).
+                    let created = |label: &str| s.tasks.iter().find(|t| t.label.as_deref() == Some(label)).map(|t| t.created_ts);
+                    let tasks: Vec<Task> = steps
                         .iter()
                         .enumerate()
                         .map(|(i, st)| Task {
@@ -317,8 +381,10 @@ impl State {
                             ts_status: ts,
                             ts_label: ts,
                             order: i as u64,
+                            created_ts: created(&st.label).unwrap_or(ts).min(ts),
                         })
                         .collect();
+                    s.tasks = tasks;
                     s.rediscover();
                 }
             }
@@ -357,11 +423,13 @@ impl State {
     }
 
     pub fn prune_with_cap(&mut self, now_us: u64, max_age_us: u64, idx: &dyn WoIndex, cap: usize) {
-        // Which sessions are linked to an active WO right now (and to which).
-        let mut linked: BTreeMap<String, String> = BTreeMap::new();
+        // Which sessions have a segment linked to an active WO right now (segment start → WO).
+        let mut linked: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
         for (k, s) in &self.sessions {
-            if let (Association::Assigned { wo, .. }, _) = associate(s, idx) {
-                linked.insert(k.clone(), wo);
+            for seg in s.segments() {
+                if let (Association::Assigned { wo, .. }, _) = associate_segment(s, &seg, idx) {
+                    linked.entry(k.clone()).or_default().push((seg.start, wo));
+                }
             }
         }
         for (k, s) in self.sessions.iter_mut() {
@@ -388,12 +456,17 @@ impl State {
             for (tier, _, k) in order.into_iter().take(self.sessions.len() - cap) {
                 self.sessions.remove(&k);
                 if tier == 3 {
-                    self.evicted.insert(k.clone(), linked[&k].clone());
+                    // One record per linked segment, so each WO it touched can say so.
+                    for (start, wo) in &linked[&k] {
+                        let rec = if *start == 0 { k.clone() } else { format!("{k}@{start}") };
+                        self.evicted.insert(rec, wo.clone());
+                    }
                 }
             }
         }
         // A session that is present again (e.g. resumed) is not "removed" any more.
-        let present: Vec<String> = self.evicted.keys().filter(|k| self.sessions.contains_key(*k)).cloned().collect();
+        let present: Vec<String> =
+            self.evicted.keys().filter(|k| self.sessions.contains_key(k.split('@').next().unwrap_or(k))).cloned().collect();
         for k in present {
             self.evicted.remove(&k);
         }
@@ -461,19 +534,47 @@ fn resolve(idx: &dyn WoIndex, repo: &str, reference: &str) -> Result<WoKey, Stri
 }
 
 /// Explicit env → plan discovery → unassigned. Manual assignment overrides all. Never guesses.
+/// A manual correction made in the dashboard (always wins for its segment).
+fn manual_association(s: &Session, manual: &Option<String>, idx: &dyn WoIndex) -> Association {
+    match manual {
+        Some(k) if WoKey::parse(k).is_some_and(|k| Some(&k.repo) != s.repo.as_ref()) => {
+            Association::Unassigned { reason: "manually assigned to a work order in another project".into() }
+        }
+        Some(k) => match WoKey::parse(k).filter(|k| idx.exists(k)) {
+            Some(key) => Association::Assigned { wo: key.as_string(), source: "manual" },
+            None => Association::Unassigned { reason: "manually assigned work order is no longer active".into() },
+        },
+        None => Association::Unassigned { reason: "manually unassigned".into() },
+    }
+}
+
+/// Association of one execution segment (WO-P11). The first segment follows the session rules
+/// (`associate`); a later one: its manual correction, else what the agent declared.
+pub fn associate_segment(s: &Session, seg: &Segment, idx: &dyn WoIndex) -> (Association, Option<String>) {
+    let Some(declared) = &seg.declared else { return associate(s, idx) };
+    if let Some((_, m)) = s.manual_seg.get(&seg.start) {
+        return (manual_association(s, m, idx), None);
+    }
+    let Some(repo) = &s.repo else {
+        return (Association::Unassigned { reason: "no working directory reported yet".into() }, None);
+    };
+    match declared {
+        None => (Association::Unassigned { reason: "agent declared no work order".into() }, None),
+        Some(r) => match resolve(idx, repo, r) {
+            Ok(k) => (Association::Assigned { wo: k.as_string(), source: "agent" }, None),
+            Err(reason) => (
+                Association::Unassigned { reason: format!("agent declared {r}: {reason}") },
+                Some(format!("agent declared {r}, which is not an active work order in this repository")),
+            ),
+        },
+    }
+}
+
+/// Association of the session's first segment (the whole session when the agent never declared).
 pub fn associate(s: &Session, idx: &dyn WoIndex) -> (Association, Option<String>) {
     let mut conflict = s.discovery_conflict.clone();
     if let Some(manual) = &s.manual {
-        return match manual {
-            Some(k) if WoKey::parse(k).is_some_and(|k| Some(&k.repo) != s.repo.as_ref()) => {
-                (Association::Unassigned { reason: "manually assigned to a work order in another project".into() }, None)
-            }
-            Some(k) => match WoKey::parse(k).filter(|k| idx.exists(k)) {
-                Some(key) => (Association::Assigned { wo: key.as_string(), source: "manual" }, None),
-                None => (Association::Unassigned { reason: "manually assigned work order is no longer active".into() }, None),
-            },
-            None => (Association::Unassigned { reason: "manually unassigned".into() }, None),
-        };
+        return (manual_association(s, manual, idx), None);
     }
     let Some(repo) = &s.repo else {
         return (Association::Unassigned { reason: "no working directory reported yet".into() }, conflict);
@@ -708,7 +809,7 @@ mod tests {
         assert!(matches!(associate(sess(&st), &idx).0, Association::Unassigned { .. }));
 
         // Manual override.
-        st.apply(&ev("m", 9, Kind::Assign { wo: Some(k("OTHER", "WO-B2").as_string()) }));
+        st.apply(&ev("m", 9, Kind::Assign { wo: Some(k("OTHER", "WO-B2").as_string()), segment: None }));
         assert_eq!(associate(sess(&st), &idx).0, Association::Assigned { wo: k("OTHER", "WO-B2").as_string(), source: "manual" });
     }
 

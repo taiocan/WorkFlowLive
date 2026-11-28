@@ -183,7 +183,8 @@ const CLAUDE: Agent = Agent {
     events: &[
         ("SessionStart", None),
         ("UserPromptSubmit", None),
-        ("PostToolUse", Some("TaskCreate|TaskUpdate|TodoWrite")),
+        // Bash: to observe `wfl wo` declarations (WO-P11); other commands give tool-name activity only.
+        ("PostToolUse", Some("TaskCreate|TaskUpdate|TodoWrite|Bash")),
         ("TaskCreated", None),
         ("TaskCompleted", None),
         ("Notification", None),
