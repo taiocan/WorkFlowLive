@@ -22,7 +22,7 @@ use workflowlive::backlog::{self, Project, WoKey};
 use workflowlive::event::{valid_id, Event, Kind, Provider, TaskStatus, CONTRACT_VERSION};
 use workflowlive::state::{State, WoIndex};
 use workflowlive::store::Store;
-use workflowlive::{client, config, now_us, registry, view};
+use workflowlive::{client, config, now_us, registry, spool, view};
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
@@ -78,6 +78,9 @@ struct App {
     store: Mutex<Store>,
     projects: RwLock<Arc<Vec<Project>>>,
     tx: broadcast::Sender<Change>,
+    data_dir: PathBuf,
+    /// Loss counters from `spool-stats.json`, reloaded after every drain.
+    loss: RwLock<Arc<spool::Stats>>,
     token: String,
     port: u16,
     /// Flips to true when shutdown starts; ends open SSE streams so shutdown can't hang.
@@ -171,6 +174,8 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
         store: Mutex::new(store),
         projects: RwLock::new(Arc::new(projects)),
         tx,
+        loss: RwLock::new(Arc::new(spool::load_stats(&dir))),
+        data_dir: dir.clone(),
         token,
         port,
         shutdown: shutdown_rx,
@@ -188,8 +193,9 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
             let mut n: u64 = 0;
             let mut registry_error: Option<String> = None;
             loop {
-                tick.tick().await;
+                tick.tick().await; // the first tick is immediate: drain right at startup
                 n += 1;
+                drain_spool(&app);
                 match sources.scan() {
                     Ok(fresh) => {
                         registry_error = None;
@@ -269,6 +275,71 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
     eprintln!("workflowlive: stopped (state checkpointed)");
     drop(lock);
     Ok(())
+}
+
+/// Replay events the hooks spooled while this collector was unreachable (WO-P5).
+/// Each batch is applied, made durable in the event log, and only then acknowledged, so a crash
+/// at any point replays the batch; event-id dedup makes that idempotent.
+fn drain_spool(app: &App) {
+    let dir = &app.data_dir;
+    loop {
+        let batch = match spool::take(dir) {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(e) => {
+                eprintln!("workflowlive: spool: {e}");
+                break;
+            }
+        };
+        let (mut applied, mut failed) = (0usize, false);
+        for e in batch.events.iter().cloned() {
+            if matches!(e.kind, Kind::Assign { .. }) {
+                // Same rule as POST /events: assignments only via /assign. Counted, not applied.
+                let _ = spool::record_rejected(dir, &e, now_us());
+                continue;
+            }
+            match ingest(app, e) {
+                Ok(true) => applied += 1,
+                Ok(false) => {}
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed || app.store.lock().unwrap().sync().is_err() {
+            eprintln!("workflowlive: spool: could not store a batch; it stays queued");
+            break;
+        }
+        let total = batch.events.len();
+        let unreadable = batch.unreadable;
+        if let Err(e) = spool::ack(dir, batch, now_us()) {
+            eprintln!("workflowlive: spool: ack failed ({e}); the batch will be replayed (deduplicated)");
+            break;
+        }
+        eprintln!("workflowlive: recovered {applied} spooled event(s) ({} duplicate, {unreadable} unreadable)", total - applied);
+    }
+    // Loss counters can change from hooks at any time; republish when they did.
+    let fresh = spool::load_stats(dir);
+    let old = app.loss.read().unwrap().clone();
+    if *old != fresh {
+        // Ping only projects whose own counters changed (isolation: no cross-project signal).
+        let mut ids: std::collections::BTreeSet<String> = fresh
+            .projects
+            .keys()
+            .chain(old.projects.keys())
+            .filter(|id| fresh.project(id) != old.project(id) && id.as_str() != spool::UNATTRIBUTED)
+            .cloned()
+            .collect();
+        if fresh.project(spool::UNATTRIBUTED) != old.project(spool::UNATTRIBUTED) {
+            ids.extend(app.projects.read().unwrap().iter().map(|p| p.id.clone())); // shown on every page
+        }
+        *app.loss.write().unwrap() = Arc::new(fresh);
+        for id in ids {
+            let _ = app.tx.send(Change::Project(id));
+        }
+        let _ = app.tx.send(Change::Overview);
+    }
 }
 
 /// Lost-event reconciliation: when the agent process a session ran in has exited and no
@@ -389,7 +460,7 @@ async fn get_overview(Ax(app): Ax<Shared>, h: HeaderMap) -> Response {
     let projects = app.projects.read().unwrap().clone();
     let v = {
         let st = app.state.lock().unwrap();
-        view::overview(&projects, &st, now_us())
+        view::overview(&projects, &st, &app.loss.read().unwrap(), now_us())
     };
     secure_headers(Json(v).into_response())
 }
@@ -402,7 +473,7 @@ async fn get_project_state(Ax(app): Ax<Shared>, AxPath(id): AxPath<String>, h: H
     let Some(p) = find_project(&app, &id) else { return not_found() };
     let v = {
         let st = app.state.lock().unwrap();
-        view::project(&p, &st, now_us())
+        view::project(&p, &st, &app.loss.read().unwrap(), now_us())
     };
     secure_headers(Json(v).into_response())
 }
@@ -424,7 +495,7 @@ async fn get_history(Ax(app): Ax<Shared>, AxPath(id): AxPath<String>, q: Result<
     let Ok(Query(q)) = q else { return err(StatusCode::BAD_REQUEST, "need wo=") };
     let page = {
         let st = app.state.lock().unwrap();
-        view::history(&p, &st, now_us(), &q.wo, q.before.unwrap_or(u64::MAX), q.limit.unwrap_or(20))
+        view::history(&p, &st, &app.loss.read().unwrap(), now_us(), &q.wo, q.before.unwrap_or(u64::MAX), q.limit.unwrap_or(20))
     };
     match page {
         Some(v) => secure_headers(Json(v).into_response()),

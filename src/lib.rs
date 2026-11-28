@@ -9,6 +9,7 @@ pub mod normalize;
 pub mod procinfo;
 pub mod progress;
 pub mod registry;
+pub mod spool;
 pub mod state;
 pub mod store;
 pub mod view;

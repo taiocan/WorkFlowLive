@@ -70,9 +70,20 @@ function track(s) {
   return t;
 }
 
+// "3 dropped (spool full), 1 unreadable" — every reason a loss was recorded for.
+function lossText(l) {
+  const parts = [];
+  if (l.overflow) parts.push(l.overflow + ' dropped (spool full)');
+  if (l.unreadable) parts.push(l.unreadable + ' unreadable');
+  if (l.rejected) parts.push(l.rejected + ' rejected by the collector');
+  return parts.join(', ');
+}
+const lossTotal = l => (l ? l.overflow + l.unreadable + l.rejected : 0);
+
 function sessionBlock(s, withUnassign) {
   const wrap = el('div');
   wrap.append(sessionMeta(s, withUnassign));
+  if (lossTotal(s.lost)) wrap.append(el('div', 'warn', '⚠ History incomplete: ' + lossTotal(s.lost) + ' event(s) lost — ' + lossText(s.lost)));
   if (s.conflict) wrap.append(el('div', 'warn', '⚠ ' + s.conflict));
   wrap.append(track(s));
   return wrap;
@@ -157,6 +168,8 @@ function renderOverview() {
   if (view.unregistered_sessions) {
     root.append(el('div', 'empty', view.unregistered_sessions + ' recent session(s) ran in directories not enabled for WorkFlow Live — not shown.'));
   }
+  if (view.lost_elsewhere) root.append(el('div', 'warn', '⚠ ' + view.lost_elsewhere + ' event(s) from directories not enabled were lost.'));
+  if (view.unattributed_lost) root.append(el('div', 'warn', '⚠ ' + view.unattributed_lost + ' lost event(s) could not be attributed to any project.'));
 }
 
 function render() {
@@ -174,6 +187,12 @@ function render() {
     const title = el('div', 'project');
     title.append(el('h2', '', p.name), el('small', '', live + ' working'));
     sec.append(title);
+    if (lossTotal(p.lost)) {
+      sec.append(el('div', 'warn', '⚠ ' + lossTotal(p.lost) + ' event(s) of this project were lost while the collector was unavailable — ' + lossText(p.lost) + '. Affected sessions are marked; their history is incomplete.'));
+    }
+    if (p.unattributed_lost) {
+      sec.append(el('div', 'warn', '⚠ ' + p.unattributed_lost + ' lost event(s) could not be attributed to any project.'));
+    }
     for (const i of p.initiatives) {
       sec.append(el('div', 'init', i.id));
       const g = el('div', 'group');

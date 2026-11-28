@@ -3,6 +3,7 @@
 
 use crate::backlog::{Project, WoKey};
 use crate::event::TaskStatus;
+use crate::spool::{self, Loss};
 use crate::state::{associate, liveness, Association, Liveness, Session, State, WoIndex};
 use serde::Serialize;
 
@@ -48,6 +49,10 @@ pub struct SessionView {
     /// Empty = no structured plan → shown as unstructured activity.
     pub blocks: Vec<BlockView>,
     pub reported_complete: bool,
+    /// Events of this session known to be lost (spool overflow, unreadable, rejected).
+    /// Present means: this session's history is incomplete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost: Option<Loss>,
 }
 
 #[derive(Serialize)]
@@ -82,7 +87,7 @@ pub const MAX_HISTORY_PAGE: usize = 50;
 
 /// Sessions of one WO of one project, newest first, with `last_ts < before`.
 /// Built from that project alone, like `project()`. `None` if the WO is not active in it.
-pub fn history(p: &Project, state: &State, now_us: u64, wo: &str, before: u64, limit: usize) -> Option<HistoryPage> {
+pub fn history(p: &Project, state: &State, loss: &spool::Stats, now_us: u64, wo: &str, before: u64, limit: usize) -> Option<HistoryPage> {
     let projects = std::slice::from_ref(p);
     let idx = Backlog(projects);
     let key = WoKey::parse(wo).filter(|k| k.repo == p.repo && idx.exists(k))?;
@@ -102,7 +107,9 @@ pub fn history(p: &Project, state: &State, now_us: u64, wo: &str, before: u64, l
         .take(limit)
         .map(|(_, s)| {
             let (assoc, conflict) = associate(s, &idx);
-            session_view(s, &assoc, conflict, now_us)
+            let mut v = session_view(s, &assoc, conflict, now_us);
+            v.lost = loss.session(&v.key);
+            v
         })
         .collect();
     let next_before = if more { sessions.last().map(|s| s.last_seen_us) } else { None };
@@ -117,6 +124,10 @@ pub struct InitiativeView {
 
 #[derive(Serialize)]
 pub struct ProjectView {
+    /// Events of this project known to be lost (totals, including sessions no longer listed).
+    pub lost: Loss,
+    /// Lost events whose project could not be determined (shown on every project page).
+    pub unattributed_lost: u64,
     pub id: String,
     pub name: String,
     pub repo: String,
@@ -155,9 +166,13 @@ pub struct OverviewProject {
 pub struct Overview {
     pub projects: Vec<OverviewProject>,
     pub unregistered_sessions: usize,
+    /// Lost events from directories that are not enabled projects (count only).
+    pub lost_elsewhere: u64,
+    pub unattributed_lost: u64,
 }
 
-pub fn overview(projects: &[Project], state: &State, now_us: u64) -> Overview {
+pub fn overview(projects: &[Project], state: &State, loss: &spool::Stats, now_us: u64) -> Overview {
+    let enabled: std::collections::HashSet<&str> = projects.iter().map(|p| p.id.as_str()).collect();
     Overview {
         projects: projects
             .iter()
@@ -169,14 +184,35 @@ pub fn overview(projects: &[Project], state: &State, now_us: u64) -> Overview {
             })
             .collect(),
         unregistered_sessions: build(projects, state, now_us).unregistered_sessions.unwrap_or(0),
+        lost_elsewhere: loss
+            .projects
+            .iter()
+            .filter(|(id, _)| !enabled.contains(id.as_str()) && id.as_str() != spool::UNATTRIBUTED)
+            .map(|(_, l)| l.total())
+            .sum(),
+        unattributed_lost: loss.project(spool::UNATTRIBUTED).total(),
     }
 }
 
 /// One project's page, built from that project alone: sessions of any other project are not
 /// monitored in this build, so they cannot appear, be assigned, or be counted.
-pub fn project(p: &Project, state: &State, now_us: u64) -> View {
+pub fn project(p: &Project, state: &State, loss: &spool::Stats, now_us: u64) -> View {
     let mut v = build(std::slice::from_ref(p), state, now_us);
     v.unregistered_sessions = None;
+    for pv in &mut v.projects {
+        pv.lost = loss.project(&pv.id);
+        pv.unattributed_lost = loss.project(spool::UNATTRIBUTED).total();
+        for i in &mut pv.initiatives {
+            for w in &mut i.work_orders {
+                for sv in &mut w.sessions {
+                    sv.lost = loss.session(&sv.key);
+                }
+            }
+        }
+    }
+    for sv in &mut v.unassigned {
+        sv.lost = loss.session(&sv.key);
+    }
     v
 }
 
@@ -217,6 +253,7 @@ fn session_view(s: &Session, assoc: &Association, conflict: Option<String>, now:
         repo: s.repo.clone(),
         blocks,
         reported_complete,
+        lost: None,
     }
 }
 
@@ -255,6 +292,8 @@ pub fn build(projects: &[Project], state: &State, now_us: u64) -> View {
     let projects_v = projects
         .iter()
         .map(|p| ProjectView {
+            lost: Loss::default(),
+            unattributed_lost: 0,
             id: p.id.clone(),
             name: p.name.clone(),
             repo: p.repo.clone(),
@@ -449,7 +488,7 @@ mod tests {
         let mut seen = Vec::new();
         let mut before = w.sessions.last().unwrap().last_seen_us;
         loop {
-            let page = history(&p, &st, 9_000, &key, before, 3).unwrap();
+            let page = history(&p, &st, &spool::Stats::default(), 9_000, &key, before, 3).unwrap();
             seen.extend(page.sessions.iter().map(|s| s.session_short.clone()));
             match page.next_before {
                 Some(b) => before = b,
@@ -457,11 +496,11 @@ mod tests {
             }
         }
         assert_eq!(seen, ["s4", "s3", "s2", "s1"], "older sessions, newest first, each once, no other project");
-        assert!(history(&p, &st, 9_000, "/nonexistent-wfl/b::INIT::WO-1", u64::MAX, 3).is_none(), "other project's WO");
+        assert!(history(&p, &st, &spool::Stats::default(), 9_000, "/nonexistent-wfl/b::INIT::WO-1", u64::MAX, 3).is_none(), "other project's WO");
     }
 
     fn project_page(p: &Project, st: &State) -> View {
-        super::project(p, st, 9_000)
+        super::project(p, st, &spool::Stats::default(), 9_000)
     }
 
     #[test]
@@ -488,7 +527,7 @@ mod tests {
         back.prune_with_cap(8_000, DAY, &idx(), 6);
         let key = WoKey { repo: A.into(), initiative: "INIT".into(), wo: "WO-1".into() }.as_string();
         assert_eq!(back.evicted_for(&key), (1, false), "eviction record persisted, not double-counted");
-        let h = history(&p, &back, 9_000, &key, u64::MAX, 50).unwrap();
+        let h = history(&p, &back, &spool::Stats::default(), 9_000, &key, u64::MAX, 50).unwrap();
         let ids: Vec<_> = h.sessions.iter().map(|s| s.session_short.as_str()).collect();
         assert_eq!(ids, ["s7", "s6", "s5", "s4", "s3", "s2"]);
         let _ = std::fs::remove_dir_all(&dir);

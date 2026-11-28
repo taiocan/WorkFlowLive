@@ -75,9 +75,18 @@ impl Store {
         Ok(())
     }
 
+    /// Make everything appended so far durable (used before acknowledging a spool batch).
+    pub fn sync(&self) -> std::io::Result<()> {
+        self.log.sync_data()
+    }
+
     pub fn checkpoint(&mut self, state: &State) -> std::io::Result<()> {
         let tmp = self.dir.join("state.json.tmp");
-        fs::write(&tmp, serde_json::to_vec(state)?)?;
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&serde_json::to_vec(state)?)?;
+            f.sync_data()?; // a checkpoint may hold acknowledged spool events
+        }
         fs::rename(&tmp, self.dir.join("state.json"))?;
         let path = self.dir.join("events.jsonl");
         let _ = fs::rename(&path, self.dir.join("events.prev.jsonl"));

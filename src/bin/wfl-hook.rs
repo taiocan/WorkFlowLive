@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use workflowlive::event::Provider;
-use workflowlive::{client, config, normalize, now_us, procinfo, registry};
+use workflowlive::{client, config, normalize, now_us, procinfo, registry, spool};
 
 const MAX_STDIN: u64 = 2 * 1024 * 1024;
 const POST_TIMEOUT: Duration = Duration::from_millis(150);
@@ -60,9 +60,17 @@ fn observe(provider: Provider) {
             event.agent_pid = Some(pid);
             event.agent_start = Some(start);
         }
-        let Some(token) = config::read_token() else { return };
         let Ok(body) = serde_json::to_vec(&event) else { return };
-        let _ = client::post_json(config::port(), "/events", &token, &body, POST_TIMEOUT);
+        // No token yet means no collector has ever run: keep the event for when one does.
+        let code = config::read_token().and_then(|t| client::post_json(config::port(), "/events", &t, &body, POST_TIMEOUT));
+        let dir = config::data_dir();
+        let _ = match code {
+            Some(200..=299) => Ok(()),
+            // Refused as invalid: retrying can't help, but the loss is counted and shown.
+            Some(400..=499) => spool::record_rejected(&dir, &event, now_us()),
+            // Unreachable, timed out or failing: keep it (durably) for the next drain.
+            _ => spool::spool_event(&dir, &event, spool::max_bytes(), now_us()),
+        };
     });
 }
 

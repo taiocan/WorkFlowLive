@@ -92,6 +92,7 @@ Data lives in `~/.local/share/workflowlive/` (override with `WFL_DATA_DIR`). The
 | Task **subjects**/step labels (cleaned, ≤140 chars, ≤200 per session) | Shell commands, tool inputs and outputs |
 | Tool name (e.g. `Bash`) for activity | Transcripts and reasoning |
 | Agent process id + start time | `wfl progress` command text (only the parsed labels and statuses) |
+| The same sanitized events in `spool.jsonl` until drained; loss counters with session ids | Anything else in the spool: it holds only contract events |
 
 A task label is the agent's own short title for a step. If a label itself is sensitive, it is stored like any other label.
 
@@ -115,7 +116,20 @@ A task label is the agent's own short title for a step. If a label itself is sen
 - Host is checked (anti DNS-rebinding) and Origin is checked (anti CSRF).
 - Bodies are limited to 64 KB, a strict CSP is applied, and all labels are rendered as text.
 
-**Fail-open.** The hook always exits 0 and prints nothing. Measured: ~2 ms per call when the server is up or down, and at most ~155 ms when the server is hung.
+**Fail-open.** The hook always exits 0 and prints nothing. Measured over 300 calls each, including process start-up: median 1.7 ms and p99 2.6 ms, whether the collector is up or down. When the collector hangs, a call takes at most ~155 ms.
+
+**Events while the collector is down (spool).**
+- If the hook can't deliver an event (no collector, a timeout, or a 5xx), it appends the already-sanitized event to `spool.jsonl`. The file is mode 0600, written under a lock and fsynced. The same happens when no token exists yet.
+- The collector drains the spool at startup and every 10 s:
+  1. it moves the spool to `spool.draining`;
+  2. it applies the events and fsyncs the event log;
+  3. only then does it delete `spool.draining`.
+- A crash at any point replays the batch, and event-id dedup prevents duplicates. In 20 trials with `kill -9` mid-drain on 2,500 events, every recovery ended with exactly 2,500 unique events and no gaps.
+- **Delivery is lossless only within 1 MB of spool.** When the spool is full, the oldest events are dropped. An event the collector refuses (4xx) is not retried. A line that can't be read back is skipped.
+- Every such loss is counted in `spool-stats.json`, per project and per session, and shown:
+  - the session gets "History incomplete: N event(s) lost — reason";
+  - the project page shows its totals;
+  - losses that can't be attributed to a project appear on every page.
 
 ## Status
 
