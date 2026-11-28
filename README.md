@@ -97,7 +97,16 @@ A task label is the agent's own short title for a step. If a label itself is sen
 
 **Bounds.**
 - When `events.jsonl` reaches 4 MB, the state is checkpointed into `state.json` and the log moves to `events.prev.jsonl`. Disk use is about 8 MB of log plus the checkpoint. A 30,000-event stress test left 2.8 MB + 4.0 MB + 0.7 MB, and server RSS was 6 MB.
-- The checkpoint is bounded by a 7-day session retention, at most 2,000 sessions, at most 200 tasks per session, and a 20,000-id dedup window.
+- The checkpoint is bounded by at most 2,000 sessions, at most 200 tasks per session, and a 20,000-id dedup window.
+- **Retention policy for sessions:**
+  - A session linked to a WO in an **active** initiative is kept as long as it stays linked. After the link ends, it is kept for 7 more days. A link ends when the initiative closes, the project is unregistered, or the session is unlinked.
+  - Every other session is kept for 7 days after its last event.
+  - Above 2,000 sessions, the oldest are evicted first, in this order:
+    1. sessions never linked to an active WO;
+    2. sessions that were linked but no longer are;
+    3. sessions of active WOs, as a last resort.
+  - Each tier-3 eviction is recorded. The WO then shows "N older session(s) removed by the storage limit", and the count survives restarts without double-counting.
+- **History.** Each WO shows its 3 newest sessions. "Show N earlier sessions" pages through the rest, 20 at a time, via `/p/<id>/history?wo=<key>&before=<ts>&limit=<n>`. The history route follows the same project isolation as the rest of the page.
 - Torn lines are skipped on replay.
 
 **Security.**

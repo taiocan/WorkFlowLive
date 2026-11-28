@@ -5,7 +5,7 @@
 //!   workflowlive scan [--project PATH]... [--projects-root PATH]
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path as AxPath, State as Ax};
+use axum::extract::{DefaultBodyLimit, Path as AxPath, Query, State as Ax};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -146,12 +146,13 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
         )));
     }
     let (mut state, rep) = Store::replay(&dir);
-    state.prune(now_us(), SESSION_RETENTION_US);
     let store = Store::open(&dir, LOG_MAX_BYTES)?;
     let projects = sources.scan().unwrap_or_else(|e| {
         eprintln!("workflowlive: {e} — monitoring only explicit --project/--projects-root flags until it is fixed");
         Sources { registry: None, ..sources.clone() }.scan().unwrap_or_default()
     });
+    // Retention needs to know which WOs are active, so prune after the backlog scan.
+    state.prune(now_us(), SESSION_RETENTION_US, &view::Backlog(&projects));
     if projects.is_empty() {
         eprintln!("workflowlive: no projects enabled — run `wfl-hook install-claude <project-dir>` to enable one");
     }
@@ -216,7 +217,8 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
                     }
                 }
                 if n.is_multiple_of(360) {
-                    app.state.lock().unwrap().prune(now_us(), SESSION_RETENTION_US);
+                    let projects = app.projects.read().unwrap().clone();
+                    app.state.lock().unwrap().prune(now_us(), SESSION_RETENTION_US, &view::Backlog(&projects));
                 }
                 reconcile_exited(&app);
             }
@@ -232,6 +234,7 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
         .route("/p/{id}", get(project_page))
         .route("/p/{id}/state", get(get_project_state))
         .route("/p/{id}/stream", get(project_stream))
+        .route("/p/{id}/history", get(get_history))
         .route("/events", post(post_event))
         .route("/assign", post(post_assign))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -402,6 +405,31 @@ async fn get_project_state(Ax(app): Ax<Shared>, AxPath(id): AxPath<String>, h: H
         view::project(&p, &st, now_us())
     };
     secure_headers(Json(v).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct HistoryQ {
+    wo: String,
+    before: Option<u64>,
+    limit: Option<usize>,
+}
+
+/// Older sessions of one WO, paginated by `before` (exclusive `last_seen_us`). Scoped like the
+/// project page: a WO of another project is rejected.
+async fn get_history(Ax(app): Ax<Shared>, AxPath(id): AxPath<String>, q: Result<Query<HistoryQ>, axum::extract::rejection::QueryRejection>, h: HeaderMap) -> Response {
+    if !host_ok(&h, app.port) {
+        return err(StatusCode::MISDIRECTED_REQUEST, "bad host");
+    }
+    let Some(p) = find_project(&app, &id) else { return not_found() };
+    let Ok(Query(q)) = q else { return err(StatusCode::BAD_REQUEST, "need wo=") };
+    let page = {
+        let st = app.state.lock().unwrap();
+        view::history(&p, &st, now_us(), &q.wo, q.before.unwrap_or(u64::MAX), q.limit.unwrap_or(20))
+    };
+    match page {
+        Some(v) => secure_headers(Json(v).into_response()),
+        None => err(StatusCode::UNPROCESSABLE_ENTITY, "not an active work order in this project"),
+    }
 }
 
 /// SSE of data-free "changed" pings for one audience; ended by the shutdown flag so a

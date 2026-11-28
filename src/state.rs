@@ -80,6 +80,9 @@ pub struct Session {
     /// Why the agent is waiting on the user ("permission" | "question"), if it said.
     #[serde(default)]
     pub waiting_reason: Option<String>,
+    /// Last time a prune saw this session linked to a WO in an active initiative (retention, WO-P2).
+    #[serde(default)]
+    pub ts_active_link: u64,
 }
 
 impl Session {
@@ -106,6 +109,7 @@ impl Session {
             agent: None,
             ts_agent: 0,
             waiting_reason: None,
+            ts_active_link: 0,
         }
     }
 
@@ -206,7 +210,25 @@ pub struct State {
     pub sessions: BTreeMap<String, Session>,
     seen: HashSet<String>,
     seen_order: VecDeque<String>,
+    /// Sessions of active-initiative WOs removed by the session cap: session key → WO key.
+    /// Keyed by session so replaying the log and re-evicting never double-counts.
+    #[serde(default)]
+    pub evicted: BTreeMap<String, String>,
+    /// True once `evicted` itself had to be trimmed: counts are then lower bounds.
+    #[serde(default)]
+    pub evicted_truncated: bool,
 }
+
+/// Retention policy (WO-P2), enforced by `State::prune`:
+/// * A session linked to a WO in an active initiative is kept while it stays linked, plus
+///   `max_age` after it was last seen linked (initiative closed, project unregistered, unlinked).
+/// * Every other session is kept for `max_age` after its last event.
+/// * Above the session cap, sessions are evicted in tiers, oldest first within a tier:
+///   1. never linked to an active WO (unassigned, unregistered directories);
+///   2. once linked, no longer (closed initiatives, unlinked);
+///   3. currently linked to an active WO — last resort, and each one is recorded in `evicted`
+///      so its WO can say that older history was removed.
+pub const MAX_EVICTION_RECORDS: usize = 10_000;
 
 impl State {
     /// Apply one event. Returns false for duplicates.
@@ -329,17 +351,62 @@ impl State {
         true
     }
 
-    /// Drop sessions with no events for `max_age_us`, and cap the total count (oldest go first).
-    pub fn prune(&mut self, now_us: u64, max_age_us: u64) {
-        self.sessions.retain(|_, s| now_us.saturating_sub(s.last_ts.max(s.ts_manual)) <= max_age_us);
-        if self.sessions.len() > MAX_SESSIONS {
-            let mut by_age: Vec<(u64, String)> =
-                self.sessions.iter().map(|(k, s)| (s.last_ts.max(s.ts_manual), k.clone())).collect();
-            by_age.sort();
-            for (_, k) in by_age.into_iter().take(self.sessions.len() - MAX_SESSIONS) {
-                self.sessions.remove(&k);
+    /// Apply the retention policy (see `MAX_EVICTION_RECORDS` docs) with the default cap.
+    pub fn prune(&mut self, now_us: u64, max_age_us: u64, idx: &dyn WoIndex) {
+        self.prune_with_cap(now_us, max_age_us, idx, MAX_SESSIONS)
+    }
+
+    pub fn prune_with_cap(&mut self, now_us: u64, max_age_us: u64, idx: &dyn WoIndex, cap: usize) {
+        // Which sessions are linked to an active WO right now (and to which).
+        let mut linked: BTreeMap<String, String> = BTreeMap::new();
+        for (k, s) in &self.sessions {
+            if let (Association::Assigned { wo, .. }, _) = associate(s, idx) {
+                linked.insert(k.clone(), wo);
             }
         }
+        for (k, s) in self.sessions.iter_mut() {
+            if linked.contains_key(k) {
+                s.ts_active_link = now_us;
+            }
+        }
+        let last = |s: &Session| s.last_ts.max(s.ts_manual).max(s.ts_active_link);
+        self.sessions.retain(|_, s| now_us.saturating_sub(last(s)) <= max_age_us);
+
+        if self.sessions.len() > cap {
+            // (tier, age key, session key): lower tiers and older sessions go first.
+            let mut order: Vec<(u8, u64, String)> = self
+                .sessions
+                .iter()
+                .map(|(k, s)| {
+                    let tier = if linked.contains_key(k) { 3 } else if s.ts_active_link > 0 { 2 } else { 1 };
+                    // Order by the session's own activity: `ts_active_link` is "now" for every
+                    // linked session and would make tier 3 alphabetical instead of oldest-first.
+                    (tier, s.last_ts.max(s.ts_manual), k.clone())
+                })
+                .collect();
+            order.sort();
+            for (tier, _, k) in order.into_iter().take(self.sessions.len() - cap) {
+                self.sessions.remove(&k);
+                if tier == 3 {
+                    self.evicted.insert(k.clone(), linked[&k].clone());
+                }
+            }
+        }
+        // A session that is present again (e.g. resumed) is not "removed" any more.
+        let present: Vec<String> = self.evicted.keys().filter(|k| self.sessions.contains_key(*k)).cloned().collect();
+        for k in present {
+            self.evicted.remove(&k);
+        }
+        while self.evicted.len() > MAX_EVICTION_RECORDS {
+            let first = self.evicted.keys().next().cloned().unwrap();
+            self.evicted.remove(&first);
+            self.evicted_truncated = true;
+        }
+    }
+
+    /// Sessions of `wo` removed by the session cap, and whether that number is a lower bound.
+    pub fn evicted_for(&self, wo: &str) -> (usize, bool) {
+        (self.evicted.values().filter(|w| *w == wo).count(), self.evicted_truncated)
     }
 
     /// Sessions whose recorded agent process no longer exists although no `SessionEnd` arrived.

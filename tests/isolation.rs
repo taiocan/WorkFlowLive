@@ -191,6 +191,17 @@ fn two_projects_are_isolated_end_to_end() {
     let (_, after) = http(port, "GET", &format!("/p/{idb}/state"), &[], "");
     assert!(after.contains("\"assoc_source\":\"manual\""), "{after}");
 
+    // 6. History is scoped the same way.
+    let enc = |k: &str| k.replace('/', "%2F").replace(':', "%3A");
+    let wo_b1_a = format!("{}::BASELINE::WO-B1", a.display());
+    let wo_b1_b = format!("{}::BASELINE::WO-B1", b.display());
+    let (code, ha) = http(port, "GET", &format!("/p/{ida}/history?wo={}", enc(&wo_b1_a)), &[], "");
+    assert_eq!(code, 200, "{ha}");
+    assert!(ha.contains("alphases") && !ha.contains("bravo") && !ha.contains("BRAVO"), "{ha}");
+    assert_eq!(http(port, "GET", &format!("/p/{ida}/history?wo={}", enc(&wo_b1_b)), &[], "").0, 422, "B's WO via A");
+    assert_eq!(http(port, "GET", &format!("/p/nope-00000000/history?wo={}", enc(&wo_b1_b)), &[], "").0, 404);
+    assert_eq!(http(port, "GET", &format!("/p/{ida}/history"), &[], "").0, 400);
+
     drop(srv);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -78,6 +78,33 @@ function sessionBlock(s, withUnassign) {
   return wrap;
 }
 
+// Expanded history per WO key → number of pages loaded (kept across live re-renders).
+const expanded = new Map();
+const HISTORY_PAGE = 20;
+
+async function loadHistory(w, box, before, pages) {
+  const q = new URLSearchParams({ wo: w.key, before: String(before), limit: String(HISTORY_PAGE) });
+  let page;
+  try {
+    const r = await fetch('/p/' + PID + '/history?' + q, { cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    page = await r.json();
+  } catch (e) {
+    box.append(el('div', 'warn', 'Could not load earlier sessions'));
+    return;
+  }
+  page.sessions.forEach(s => box.append(sessionBlock(s, true)));
+  if (!page.next_before) return;
+  if (pages > 1) return loadHistory(w, box, page.next_before, pages - 1);
+  const more = el('button', 'link', 'Show more');
+  more.onclick = () => {
+    more.remove();
+    expanded.set(w.key, (expanded.get(w.key) || 1) + 1);
+    loadHistory(w, box, page.next_before, 1);
+  };
+  box.append(more);
+}
+
 function woRow(w) {
   const row = el('div', 'wo' + (w.sessions.length ? '' : ' quiet'));
   const info = el('div');
@@ -86,10 +113,21 @@ function woRow(w) {
   meta.append(el('span', 'chip', 'Backlog: ' + (w.backlog_status || 'no status')));
   info.append(meta);
   if (w.discrepancy) info.append(el('div', 'warn', '⚠ ' + w.discrepancy));
+  if (w.removed_by_limit) {
+    info.append(el('div', 'warn', (w.removed_is_lower_bound ? 'At least ' : '') + w.removed_by_limit + ' older session(s) removed by the storage limit'));
+  }
   row.append(info);
   const right = el('div', 'sessions');
   if (w.sessions.length) w.sessions.forEach(s => right.append(sessionBlock(s, true)));
   else right.append(el('div', 'empty', w.terminal ? '' : 'No observed agent session'));
+  if (w.earlier_count) {
+    const open = expanded.has(w.key);
+    const toggle = el('button', 'link', open ? 'Hide earlier sessions' : 'Show ' + w.earlier_count + ' earlier session(s)');
+    toggle.onclick = () => { if (open) expanded.delete(w.key); else expanded.set(w.key, 1); render(); };
+    const box = el('div', 'history');
+    right.append(toggle, box);
+    if (open) loadHistory(w, box, w.sessions[w.sessions.length - 1].last_seen_us, expanded.get(w.key));
+  }
   row.append(right);
   return row;
 }

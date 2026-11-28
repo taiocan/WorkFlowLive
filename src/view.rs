@@ -59,7 +59,54 @@ pub struct WoView {
     pub backlog_status_source: &'static str,
     pub terminal: bool,
     pub discrepancy: Option<String>,
+    /// The newest `MAX_SESSIONS_PER_WO` sessions; older ones via `/p/<id>/history`.
     pub sessions: Vec<SessionView>,
+    /// Stored sessions older than the ones shown.
+    pub earlier_count: usize,
+    /// Sessions of this WO removed by the storage limit (retention policy tier 3).
+    pub removed_by_limit: usize,
+    /// `removed_by_limit` is a lower bound (the eviction record itself was trimmed).
+    pub removed_is_lower_bound: bool,
+}
+
+#[derive(Serialize)]
+pub struct HistoryPage {
+    pub now_us: u64,
+    pub wo: String,
+    pub sessions: Vec<SessionView>,
+    /// Cursor for the next page (`before=`), if more exist.
+    pub next_before: Option<u64>,
+}
+
+pub const MAX_HISTORY_PAGE: usize = 50;
+
+/// Sessions of one WO of one project, newest first, with `last_ts < before`.
+/// Built from that project alone, like `project()`. `None` if the WO is not active in it.
+pub fn history(p: &Project, state: &State, now_us: u64, wo: &str, before: u64, limit: usize) -> Option<HistoryPage> {
+    let projects = std::slice::from_ref(p);
+    let idx = Backlog(projects);
+    let key = WoKey::parse(wo).filter(|k| k.repo == p.repo && idx.exists(k))?;
+    let key = key.as_string();
+    let mut found: Vec<(u64, &Session)> = state
+        .sessions
+        .values()
+        .filter(|s| s.repo.as_deref() == Some(p.repo.as_str()) && s.last_ts < before)
+        .filter(|s| matches!(associate(s, &idx).0, Association::Assigned { ref wo, .. } if *wo == key))
+        .map(|s| (s.last_ts, s))
+        .collect();
+    found.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+    let limit = limit.clamp(1, MAX_HISTORY_PAGE);
+    let more = found.len() > limit;
+    let sessions: Vec<SessionView> = found
+        .iter()
+        .take(limit)
+        .map(|(_, s)| {
+            let (assoc, conflict) = associate(s, &idx);
+            session_view(s, &assoc, conflict, now_us)
+        })
+        .collect();
+    let next_before = if more { sessions.last().map(|s| s.last_seen_us) } else { None };
+    Some(HistoryPage { now_us, wo: key, sessions, next_before })
 }
 
 #[derive(Serialize)]
@@ -228,7 +275,12 @@ pub fn build(projects: &[Project], state: &State, now_us: u64) -> View {
                             });
                             let mut sessions = by_wo.remove(&key).unwrap_or_default();
                             sessions.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+                            let earlier_count = sessions.len().saturating_sub(MAX_SESSIONS_PER_WO);
+                            let (removed_by_limit, removed_is_lower_bound) = state.evicted_for(&key);
                             WoView {
+                                earlier_count,
+                                removed_by_limit,
+                                removed_is_lower_bound,
                                 key,
                                 id: w.id.clone(),
                                 title: w.title.clone(),
@@ -255,6 +307,9 @@ mod tests {
     use crate::event::{Event, Kind, Provider, CONTRACT_VERSION};
 
     fn project(repo: &str, wo: &str) -> Project {
+        project_wos(repo, &[wo])
+    }
+    fn project_wos(repo: &str, wos: &[&str]) -> Project {
         Project {
             id: crate::registry::project_id(repo),
             repo: repo.into(),
@@ -264,24 +319,33 @@ mod tests {
                 id: "INIT".into(),
                 dir: String::new(),
                 active: true,
-                work_orders: vec![WorkOrder {
-                    id: wo.into(),
-                    title: "T".into(),
-                    file: String::new(),
-                    status_text: Some("PENDING".into()),
-                    status: Some("PENDING".into()),
-                    status_source: "readme",
-                    terminal: false,
-                    discrepancy: None,
-                }],
+                work_orders: wos
+                    .iter()
+                    .map(|wo| WorkOrder {
+                        id: wo.to_string(),
+                        title: "T".into(),
+                        file: String::new(),
+                        status_text: Some("PENDING".into()),
+                        status: Some("PENDING".into()),
+                        status_source: "readme",
+                        terminal: false,
+                        discrepancy: None,
+                    })
+                    .collect(),
             }],
         }
     }
     fn start(st: &mut State, sid: &str, cwd: &str, wo_env: Option<&str>) {
-        st.apply(&Event {
+        start_at(st, sid, cwd, wo_env, 1_000)
+    }
+    fn start_at(st: &mut State, sid: &str, cwd: &str, wo_env: Option<&str>, ts: u64) {
+        st.apply(&ev_at(sid, cwd, wo_env, ts));
+    }
+    fn ev_at(sid: &str, cwd: &str, wo_env: Option<&str>, ts: u64) -> Event {
+        Event {
             v: CONTRACT_VERSION,
-            event_id: format!("e-{sid}"),
-            ts_us: 1_000,
+            event_id: format!("e-{sid}-{ts}"),
+            ts_us: ts,
             provider: Provider::Claude,
             session_id: sid.into(),
             cwd: Some(cwd.into()),
@@ -289,8 +353,10 @@ mod tests {
             agent_pid: None,
             agent_start: None,
             kind: Kind::SessionStart,
-        });
+        }
     }
+    const DAY: u64 = 24 * 3600 * 1_000_000;
+    const A: &str = "/nonexistent-wfl/a";
 
     #[test]
     fn unregistered_sessions_are_counted_never_attributed() {
@@ -318,5 +384,113 @@ mod tests {
         let v = build(&[project(a, "WO-1")], &st, 2_000);
         assert_eq!(v.projects[0].initiatives[0].work_orders[0].sessions.len(), 1, "back after re-registration");
         assert_eq!(v.projects[0].id, crate::registry::project_id(a));
+    }
+
+    #[test]
+    fn retention_keeps_active_history_then_grace_period() {
+        let p = project(A, "WO-1");
+        let mut st = State::default();
+        start_at(&mut st, "linked", A, Some("WO-1"), DAY);
+        start_at(&mut st, "loose", A, None, DAY);
+        // 10 days later: the unlinked session ages out, the active-WO session does not.
+        st.prune(11 * DAY, 7 * DAY, &Backlog(std::slice::from_ref(&p)));
+        assert!(st.sessions.contains_key("claude:linked") && !st.sessions.contains_key("claude:loose"));
+        // Initiative closes (WO no longer active): kept for 7 more days, then removed.
+        st.prune(17 * DAY, 7 * DAY, &Backlog(&[]));
+        assert!(st.sessions.contains_key("claude:linked"), "grace period after the link ends");
+        st.prune(19 * DAY, 7 * DAY, &Backlog(&[]));
+        assert!(!st.sessions.contains_key("claude:linked"));
+    }
+
+    #[test]
+    fn cap_evicts_by_tier_and_records_active_history_loss() {
+        let p = project_wos(A, &["WO-1", "WO-2"]);
+        let only1 = project(A, "WO-1");
+        let mut st = State::default();
+        start_at(&mut st, "t3-old", A, Some("WO-1"), 1_000);
+        start_at(&mut st, "t3-mid", A, Some("WO-1"), 2_000);
+        start_at(&mut st, "t3-new", A, Some("WO-1"), 3_000);
+        start_at(&mut st, "t2", A, Some("WO-2"), 9_000);
+        st.prune(10_000, DAY, &Backlog(std::slice::from_ref(&p))); // t2 seen linked to active WO-2
+        start_at(&mut st, "t1", A, None, 9_500); // never linked, newest of all
+        // WO-2's initiative is gone; cap 4 → only the never-linked session goes.
+        st.prune_with_cap(11_000, DAY, &Backlog(std::slice::from_ref(&only1)), 4);
+        assert!(!st.sessions.contains_key("claude:t1"), "tier 1 first even though newest");
+        assert_eq!(st.sessions.len(), 4);
+        st.prune_with_cap(11_000, DAY, &Backlog(std::slice::from_ref(&only1)), 3);
+        assert!(!st.sessions.contains_key("claude:t2"), "then tier 2");
+        assert!(st.evicted.is_empty(), "no active history lost yet");
+        st.prune_with_cap(11_000, DAY, &Backlog(std::slice::from_ref(&only1)), 2);
+        assert!(!st.sessions.contains_key("claude:t3-old"), "tier 3 oldest last");
+        let key = WoKey { repo: A.into(), initiative: "INIT".into(), wo: "WO-1".into() }.as_string();
+        assert_eq!(st.evicted_for(&key), (1, false));
+        let v = build(std::slice::from_ref(&only1), &st, 12_000);
+        let w = &v.projects[0].initiatives[0].work_orders[0];
+        assert_eq!((w.removed_by_limit, w.earlier_count, w.sessions.len()), (1, 0, 2));
+        // Replaying the log re-creates the session; evicting it again does not double-count.
+        st.apply(&ev_at("t3-old", A, Some("WO-1"), 1_000));
+        st.apply(&ev_at("t3-old", A, Some("WO-1"), 1_001));
+        st.prune_with_cap(11_000, DAY, &Backlog(std::slice::from_ref(&only1)), 2);
+        assert_eq!(st.evicted_for(&key).0, 1);
+    }
+
+    #[test]
+    fn history_pages_reach_every_session_once() {
+        let p = project(A, "WO-1");
+        let mut st = State::default();
+        for i in 1..=7u64 {
+            start_at(&mut st, &format!("s{i}"), A, Some("WO-1"), i * 1_000);
+        }
+        start_at(&mut st, "other", "/nonexistent-wfl/b", Some("WO-1"), 5_500);
+        let v = project_page(&p, &st);
+        let w = &v.projects[0].initiatives[0].work_orders[0];
+        assert_eq!((w.sessions.len(), w.earlier_count), (3, 4));
+        let key = w.key.clone();
+        let mut seen = Vec::new();
+        let mut before = w.sessions.last().unwrap().last_seen_us;
+        loop {
+            let page = history(&p, &st, 9_000, &key, before, 3).unwrap();
+            seen.extend(page.sessions.iter().map(|s| s.session_short.clone()));
+            match page.next_before {
+                Some(b) => before = b,
+                None => break,
+            }
+        }
+        assert_eq!(seen, ["s4", "s3", "s2", "s1"], "older sessions, newest first, each once, no other project");
+        assert!(history(&p, &st, 9_000, "/nonexistent-wfl/b::INIT::WO-1", u64::MAX, 3).is_none(), "other project's WO");
+    }
+
+    fn project_page(p: &Project, st: &State) -> View {
+        super::project(p, st, 9_000)
+    }
+
+    #[test]
+    fn history_and_eviction_records_survive_checkpoint_and_replay() {
+        let dir = std::env::temp_dir().join(format!("wfl-p2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = project(A, "WO-1");
+        let idx = || Backlog(std::slice::from_ref(&p));
+        let mut store = crate::store::Store::open(&dir, 1 << 20).unwrap();
+        let mut st = State::default();
+        for i in 1..=6u64 {
+            let e = ev_at(&format!("s{i}"), A, Some("WO-1"), i * 1_000);
+            st.apply(&e);
+            store.append(&e, &st).unwrap();
+        }
+        st.prune_with_cap(7_000, DAY, &idx(), 5);
+        store.checkpoint(&st).unwrap();
+        let e = ev_at("s7", A, Some("WO-1"), 7_000); // after the checkpoint, in the log only
+        st.apply(&e);
+        store.append(&e, &st).unwrap();
+        drop(store);
+        let (mut back, _) = crate::store::Store::replay(&dir);
+        back.prune_with_cap(8_000, DAY, &idx(), 6);
+        let key = WoKey { repo: A.into(), initiative: "INIT".into(), wo: "WO-1".into() }.as_string();
+        assert_eq!(back.evicted_for(&key), (1, false), "eviction record persisted, not double-counted");
+        let h = history(&p, &back, 9_000, &key, u64::MAX, 50).unwrap();
+        let ids: Vec<_> = h.sessions.iter().map(|s| s.session_short.as_str()).collect();
+        assert_eq!(ids, ["s7", "s6", "s5", "s4", "s3", "s2"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
