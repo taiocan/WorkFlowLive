@@ -65,3 +65,4 @@ button:focus-visible,select:focus-visible{outline:2px solid var(--blue);outline-
 .note{font-size:11px;color:var(--muted);margin:18px 0 0}
 .placeholder{color:var(--muted);font-size:13px;border:1px dashed var(--line);border-radius:14px;padding:24px}
 @media(max-width:700px){main{padding:25px 16px}.wo{grid-template-columns:1fr;gap:8px;padding:16px}.step{flex:0 0 108px}header{margin-bottom:30px}}
+a.woname,a.back{color:inherit;text-decoration:underline;text-underline-offset:3px}a.back{font-size:12px;color:var(--muted);display:inline-block;margin:0 0 12px}

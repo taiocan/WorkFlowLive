@@ -16,8 +16,12 @@ cargo test
 ```sh
 ./target/release/wfl-hook install-claude /home/rimo/projects/EvidenceAtlas --enable-task-tools   # enables the project
 ./target/release/workflowlive
-# open http://127.0.0.1:8765
+# open http://127.0.0.1:8765 — lists enabled projects; each has its own page at /p/<project_id>
 ```
+
+- **One page per project.** Each project page (`/p/<id>`, plus its `/state` and `/stream`) is built on the server from that project alone. Another project's sessions, labels and update notifications never reach it.
+- **Assignment stays in its project.** The session and the work order must both belong to the page's project. Anything else is rejected with 404/422.
+- **The overview (`/`) shows names and links only.** It never includes session data, and an unknown project id returns 404.
 
 - **Only enabled projects are monitored.** Installing hooks registers the project in `projects.json` in the data directory, and the collector rereads that file every 10 s. Nothing is scanned implicitly.
 - **Project ids are stable.** Each project has an id like `evidenceatlas-a5a52649`, derived from its canonical git root. Symlinks resolve to the same id, and two folders with the same name get different ids.
@@ -25,7 +29,7 @@ cargo test
 - **History survives unregistering.** Unregistering a project keeps its event history, and the history reappears if the project is registered again.
 - **A damaged registry is never overwritten.** Installs refuse, and the collector keeps its last good project list.
 - **Flags add to the registry.** `--project PATH` (repeatable) and `--projects-root PATH` (every child folder with `backlog/` or `maintenance/backlog/`) are monitored in addition to the registered projects.
-- `workflowlive sim --cwd /home/rimo/projects/EvidenceAtlas --wo WO-B1` sends a simulated session.
+- `workflowlive sim --cwd /home/rimo/projects/EvidenceAtlas --wo WO-B1` sends a simulated session (it appears only if that directory is an enabled project).
 - `workflowlive scan --project PATH` prints what the backlog scanner sees.
 
 ## Connect Claude Code (project-level)

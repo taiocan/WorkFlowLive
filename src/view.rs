@@ -89,8 +89,48 @@ pub struct View {
     pub unassigned: Vec<SessionView>,
     pub assign_options: Vec<AssignOption>,
     /// Recent sessions whose directory is not an enabled project. Counted only: they are never
-    /// attributed to, or shown in, any project.
+    /// attributed to, or shown in, any project. Omitted from project pages, where it would
+    /// leak other projects' activity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unregistered_sessions: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct OverviewProject {
+    pub id: String,
+    pub name: String,
+    pub active_initiatives: usize,
+    pub link: String,
+}
+
+/// The `/` page: enabled projects and links only — no session data.
+#[derive(Serialize)]
+pub struct Overview {
+    pub projects: Vec<OverviewProject>,
     pub unregistered_sessions: usize,
+}
+
+pub fn overview(projects: &[Project], state: &State, now_us: u64) -> Overview {
+    Overview {
+        projects: projects
+            .iter()
+            .map(|p| OverviewProject {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                active_initiatives: p.initiatives.iter().filter(|i| i.active).count(),
+                link: format!("/p/{}", p.id),
+            })
+            .collect(),
+        unregistered_sessions: build(projects, state, now_us).unregistered_sessions.unwrap_or(0),
+    }
+}
+
+/// One project's page, built from that project alone: sessions of any other project are not
+/// monitored in this build, so they cannot appear, be assigned, or be counted.
+pub fn project(p: &Project, state: &State, now_us: u64) -> View {
+    let mut v = build(std::slice::from_ref(p), state, now_us);
+    v.unregistered_sessions = None;
+    v
 }
 
 fn session_view(s: &Session, assoc: &Association, conflict: Option<String>, now: u64) -> SessionView {
@@ -205,7 +245,7 @@ pub fn build(projects: &[Project], state: &State, now_us: u64) -> View {
         })
         .filter(|p| !p.initiatives.is_empty())
         .collect();
-    View { now_us, projects: projects_v, unassigned, assign_options, unregistered_sessions }
+    View { now_us, projects: projects_v, unassigned, assign_options, unregistered_sessions: Some(unregistered_sessions) }
 }
 
 #[cfg(test)]
@@ -264,7 +304,7 @@ mod tests {
         let shown: Vec<&str> = v.projects[0].initiatives[0].work_orders[0].sessions.iter().map(|s| s.session_short.as_str()).collect();
         assert_eq!(shown, ["s-a"], "the unregistered project's WO-1 session is not routed into project a");
         assert!(v.unassigned.is_empty());
-        assert_eq!(v.unregistered_sessions, 2);
+        assert_eq!(v.unregistered_sessions, Some(2));
         assert!(!serde_json::to_string(&v).unwrap().contains("s-b"), "nothing about it is exposed");
     }
 
@@ -273,7 +313,7 @@ mod tests {
         let a = "/nonexistent-wfl/a";
         let mut st = State::default();
         start(&mut st, "s-a", a, Some("WO-1"));
-        assert_eq!(build(&[], &st, 2_000).unregistered_sessions, 1, "unregistered: hidden, state untouched");
+        assert_eq!(build(&[], &st, 2_000).unregistered_sessions, Some(1), "unregistered: hidden, state untouched");
         assert!(st.sessions.contains_key("claude:s-a"));
         let v = build(&[project(a, "WO-1")], &st, 2_000);
         assert_eq!(v.projects[0].initiatives[0].work_orders[0].sessions.len(), 1, "back after re-registration");

@@ -398,6 +398,9 @@ pub fn associate(s: &Session, idx: &dyn WoIndex) -> (Association, Option<String>
     let mut conflict = s.discovery_conflict.clone();
     if let Some(manual) = &s.manual {
         return match manual {
+            Some(k) if WoKey::parse(k).is_some_and(|k| Some(&k.repo) != s.repo.as_ref()) => {
+                (Association::Unassigned { reason: "manually assigned to a work order in another project".into() }, None)
+            }
             Some(k) => match WoKey::parse(k).filter(|k| idx.exists(k)) {
                 Some(key) => (Association::Assigned { wo: key.as_string(), source: "manual" }, None),
                 None => (Association::Unassigned { reason: "manually assigned work order is no longer active".into() }, None),

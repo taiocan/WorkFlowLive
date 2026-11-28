@@ -4,6 +4,10 @@ const TOKEN = document.querySelector('meta[name="wfl-token"]').content;
 const root = document.getElementById('projects');
 const conn = document.getElementById('conn');
 let view = null;
+// `/p/<project_id>` shows one project; `/` lists the enabled projects (no session data).
+const PID = (location.pathname.match(/^\/p\/([A-Za-z0-9_.-]+)\/?$/) || [])[1] || null;
+const STATE_URL = PID ? '/p/' + PID + '/state' : '/projects';
+const STREAM_URL = PID ? '/p/' + PID + '/stream' : '/stream';
 
 function el(tag, cls, txt) {
   const e = document.createElement(tag);
@@ -90,13 +94,41 @@ function woRow(w) {
   return row;
 }
 
-function render() {
+function renderOverview() {
   root.replaceChildren();
+  document.getElementById('unassigned-section').hidden = true;
+  const sec = el('section');
+  const title = el('div', 'project');
+  title.append(el('h2', '', 'Enabled projects'), el('small', '', 'open a project to see its work orders and sessions'));
+  sec.append(title);
+  const g = el('div', 'group');
   if (!view.projects.length) {
-    root.append(el('div', 'placeholder', 'No active initiatives in the enabled projects. Enable a project with: wfl-hook install-claude <project-dir>'));
+    g.append(el('div', 'placeholder', 'No projects enabled. Enable one with: wfl-hook install-claude <project-dir>'));
   }
+  for (const p of view.projects) {
+    const row = el('div', 'wo');
+    const info = el('div');
+    const a = el('a', 'woname', p.name);
+    a.href = p.link;
+    info.append(a, el('div', 'meta', p.id));
+    row.append(info, el('div', 'empty', p.active_initiatives + ' active initiative(s)'));
+    g.append(row);
+  }
+  sec.append(g);
+  root.append(sec);
   if (view.unregistered_sessions) {
     root.append(el('div', 'empty', view.unregistered_sessions + ' recent session(s) ran in directories not enabled for WorkFlow Live — not shown.'));
+  }
+}
+
+function render() {
+  if (!PID) return renderOverview();
+  root.replaceChildren();
+  const back = el('a', 'back', '← All projects');
+  back.href = '/';
+  root.append(back);
+  if (!view.projects.length) {
+    root.append(el('div', 'placeholder', 'This project has no active initiative.'));
   }
   for (const p of view.projects) {
     const sec = el('section');
@@ -145,7 +177,7 @@ async function assign(session, wo) {
   const r = await fetch('/assign', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN },
-    body: JSON.stringify({ session, wo }),
+    body: JSON.stringify({ project: PID, session, wo }),
   });
   if (!r.ok) alert('Assignment failed: ' + (await r.text()));
   refresh();
@@ -159,7 +191,7 @@ function setConn(ok, text) {
 let pending = null;
 async function refresh() {
   try {
-    const r = await fetch('/state', { cache: 'no-store' });
+    const r = await fetch(STATE_URL, { cache: 'no-store' });
     if (!r.ok) throw new Error(r.status);
     view = await r.json();
     render();
@@ -173,7 +205,7 @@ function soon() {
   pending = setTimeout(() => { pending = null; refresh(); }, 150);
 }
 
-const es = new EventSource('/stream');
+const es = new EventSource(STREAM_URL);
 es.addEventListener('changed', soon);
 es.onopen = soon;
 es.onerror = () => setConn(false, 'Reconnecting…');

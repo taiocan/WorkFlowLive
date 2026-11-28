@@ -5,7 +5,7 @@
 //!   workflowlive scan [--project PATH]... [--projects-root PATH]
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State as Ax};
+use axum::extract::{DefaultBodyLimit, Path as AxPath, State as Ax};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -63,11 +63,21 @@ impl Sources {
     }
 }
 
+/// A change notification. Carries no data; it only tells one audience to refetch.
+/// Project changes go only to that project's stream (isolation, WO-P4).
+#[derive(Clone, Debug, PartialEq)]
+enum Change {
+    /// Something in this project (by `project_id`) changed.
+    Project(String),
+    /// The overview (set of enabled projects) changed.
+    Overview,
+}
+
 struct App {
     state: Mutex<State>,
     store: Mutex<Store>,
     projects: RwLock<Arc<Vec<Project>>>,
-    tx: broadcast::Sender<()>,
+    tx: broadcast::Sender<Change>,
     token: String,
     port: u16,
     /// Flips to true when shutdown starts; ends open SSE streams so shutdown can't hang.
@@ -169,7 +179,10 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
     {
         let app = app.clone();
         tokio::spawn(async move {
-            let mut last = serde_json::to_string(&**app.projects.read().unwrap()).unwrap_or_default();
+            let sigs = |ps: &[Project]| -> std::collections::BTreeMap<String, String> {
+                ps.iter().map(|p| (p.id.clone(), serde_json::to_string(p).unwrap_or_default())).collect()
+            };
+            let mut last = sigs(&app.projects.read().unwrap());
             let mut tick = tokio::time::interval(RESCAN_EVERY);
             let mut n: u64 = 0;
             let mut registry_error: Option<String> = None;
@@ -179,11 +192,19 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
                 match sources.scan() {
                     Ok(fresh) => {
                         registry_error = None;
-                        let sig = serde_json::to_string(&fresh).unwrap_or_default();
-                        if sig != last {
-                            last = sig;
+                        let now = sigs(&fresh);
+                        if now != last {
                             *app.projects.write().unwrap() = Arc::new(fresh);
-                            let _ = app.tx.send(());
+                            let ids: std::collections::BTreeSet<&String> = last.keys().chain(now.keys()).collect();
+                            for id in ids {
+                                if last.get(id) != now.get(id) {
+                                    let _ = app.tx.send(Change::Project(id.clone()));
+                                }
+                            }
+                            if !last.keys().eq(now.keys()) {
+                                let _ = app.tx.send(Change::Overview);
+                            }
+                            last = now;
                         }
                     }
                     // A damaged registry never unregisters everything: keep the last good list.
@@ -206,8 +227,11 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
         .route("/", get(index))
         .route("/app.js", get(|| async { asset(APP_JS, "text/javascript; charset=utf-8") }))
         .route("/app.css", get(|| async { asset(APP_CSS, "text/css; charset=utf-8") }))
-        .route("/state", get(get_state))
-        .route("/stream", get(stream))
+        .route("/projects", get(get_overview))
+        .route("/stream", get(overview_stream))
+        .route("/p/{id}", get(project_page))
+        .route("/p/{id}/state", get(get_project_state))
+        .route("/p/{id}/stream", get(project_stream))
         .route("/events", post(post_event))
         .route("/assign", post(post_assign))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -335,24 +359,59 @@ async fn index(Ax(app): Ax<Shared>, h: HeaderMap) -> Response {
     secure_headers(([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response())
 }
 
-async fn get_state(Ax(app): Ax<Shared>, h: HeaderMap) -> Response {
+/// The enabled project with this id, if any. Unknown ids never reveal which ids exist.
+fn find_project(app: &App, id: &str) -> Option<Project> {
+    app.projects.read().unwrap().iter().find(|p| p.id == id).cloned()
+}
+
+fn not_found() -> Response {
+    err(StatusCode::NOT_FOUND, "unknown project")
+}
+
+async fn project_page(Ax(app): Ax<Shared>, AxPath(id): AxPath<String>, h: HeaderMap) -> Response {
+    if !host_ok(&h, app.port) {
+        return err(StatusCode::MISDIRECTED_REQUEST, "bad host");
+    }
+    if find_project(&app, &id).is_none() {
+        return not_found();
+    }
+    index(Ax(app), h).await
+}
+
+/// Names and links of the enabled projects only — no session data.
+async fn get_overview(Ax(app): Ax<Shared>, h: HeaderMap) -> Response {
     if !host_ok(&h, app.port) {
         return err(StatusCode::MISDIRECTED_REQUEST, "bad host");
     }
     let projects = app.projects.read().unwrap().clone();
     let v = {
         let st = app.state.lock().unwrap();
-        view::build(&projects, &st, now_us())
+        view::overview(&projects, &st, now_us())
     };
     secure_headers(Json(v).into_response())
 }
 
-async fn stream(Ax(app): Ax<Shared>, h: HeaderMap) -> Response {
+/// One project's view, built from that project alone: other projects' sessions can't appear.
+async fn get_project_state(Ax(app): Ax<Shared>, AxPath(id): AxPath<String>, h: HeaderMap) -> Response {
     if !host_ok(&h, app.port) {
         return err(StatusCode::MISDIRECTED_REQUEST, "bad host");
     }
-    // Change notifications, ended by the shutdown flag so a graceful stop never waits on browsers.
-    let changes = BroadcastStream::new(app.tx.subscribe()).map(|_| true);
+    let Some(p) = find_project(&app, &id) else { return not_found() };
+    let v = {
+        let st = app.state.lock().unwrap();
+        view::project(&p, &st, now_us())
+    };
+    secure_headers(Json(v).into_response())
+}
+
+/// SSE of data-free "changed" pings for one audience; ended by the shutdown flag so a
+/// graceful stop never waits on browsers. A lagged receiver just triggers a refetch.
+fn change_stream(app: &App, want: Change) -> Response {
+    let changes = BroadcastStream::new(app.tx.subscribe()).filter_map(move |c| match c {
+        Ok(c) if c == want => Some(true),
+        Ok(_) => None,
+        Err(_) => Some(true),
+    });
     let stop = WatchStream::new(app.shutdown.clone()).filter(|v| *v).map(|_| false);
     let s = changes
         .merge(stop)
@@ -361,17 +420,36 @@ async fn stream(Ax(app): Ax<Shared>, h: HeaderMap) -> Response {
     Sse::new(s).keep_alive(KeepAlive::new().interval(Duration::from_secs(20))).into_response()
 }
 
+async fn project_stream(Ax(app): Ax<Shared>, AxPath(id): AxPath<String>, h: HeaderMap) -> Response {
+    if !host_ok(&h, app.port) {
+        return err(StatusCode::MISDIRECTED_REQUEST, "bad host");
+    }
+    if find_project(&app, &id).is_none() {
+        return not_found();
+    }
+    change_stream(&app, Change::Project(id))
+}
+
+async fn overview_stream(Ax(app): Ax<Shared>, h: HeaderMap) -> Response {
+    if !host_ok(&h, app.port) {
+        return err(StatusCode::MISDIRECTED_REQUEST, "bad host");
+    }
+    change_stream(&app, Change::Overview)
+}
+
 fn ingest(app: &App, e: Event) -> std::io::Result<bool> {
-    let applied = {
+    let (applied, repo) = {
         let mut st = app.state.lock().unwrap();
         let applied = st.apply(&e);
         if applied {
             app.store.lock().unwrap().append(&e, &st)?;
         }
-        applied
+        let key = format!("{}:{}", e.provider.as_str(), e.session_id);
+        (applied, st.sessions.get(&key).and_then(|s| s.repo.clone()))
     };
-    if applied {
-        let _ = app.tx.send(());
+    // Notify only the project the session's own directory belongs to (none if unknown).
+    if let (true, Some(repo)) = (applied, repo) {
+        let _ = app.tx.send(Change::Project(registry::project_id(&repo)));
     }
     Ok(applied)
 }
@@ -397,6 +475,8 @@ async fn post_event(Ax(app): Ax<Shared>, h: HeaderMap, body: Bytes) -> Response 
 
 #[derive(serde::Deserialize)]
 struct AssignReq {
+    /// The project page the request comes from. Session and WO must both belong to it.
+    project: String,
     session: String,
     wo: Option<String>,
 }
@@ -410,14 +490,16 @@ async fn post_assign(Ax(app): Ax<Shared>, h: HeaderMap, body: Bytes) -> Response
     let (Some(provider), true) = (Provider::parse(prov), valid_id(sid)) else {
         return err(StatusCode::BAD_REQUEST, "bad session");
     };
-    if !app.state.lock().unwrap().sessions.contains_key(&req.session) {
+    let Some(project) = find_project(&app, &req.project) else { return not_found() };
+    // A session of another (or no) project is reported exactly like a missing one.
+    let in_project = app.state.lock().unwrap().sessions.get(&req.session).is_some_and(|s| s.repo.as_deref() == Some(project.repo.as_str()));
+    if !in_project {
         return err(StatusCode::NOT_FOUND, "unknown session");
     }
     if let Some(w) = &req.wo {
-        let projects = app.projects.read().unwrap().clone();
-        let ok = WoKey::parse(w).is_some_and(|k| view::Backlog(&projects).exists(&k));
+        let ok = WoKey::parse(w).is_some_and(|k| k.repo == project.repo && view::Backlog(std::slice::from_ref(&project)).exists(&k));
         if !ok {
-            return err(StatusCode::UNPROCESSABLE_ENTITY, "not an active work order");
+            return err(StatusCode::UNPROCESSABLE_ENTITY, "not an active work order in this project");
         }
     }
     let ts = now_us();
