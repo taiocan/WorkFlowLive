@@ -27,7 +27,7 @@ pub struct ReplayReport {
 
 impl Store {
     pub fn open(dir: &Path, max_bytes: u64) -> std::io::Result<Store> {
-        fs::create_dir_all(dir)?;
+        crate::config::secure_dir(dir)?;
         let path = dir.join("events.jsonl");
         let log = OpenOptions::new().create(true).append(true).open(&path)?;
         let bytes = log.metadata()?.len();

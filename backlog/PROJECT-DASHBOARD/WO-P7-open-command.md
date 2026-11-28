@@ -77,3 +77,11 @@ Slash-command or extension packaging.
 - **Other tests changed.** The P6 foreign-service test now asserts that the TCP listener receives no requests at all. The spool rejection test uses a stand-in socket that answers 422. The race test hides the socket by renaming it, so hooks spool while the collector drains: 176 drains interleaved with 800 writes, every event exactly once.
 - **Hook latency** (release, socket delivery, 300 calls each): SessionStart median 1.96 ms, p99 2.81 ms; other events median 1.64 ms, p99 2.40 ms; first SessionStart, which starts the collector, 3.27 ms. Well under the 20 ms limit.
 - **Pilot.** `./install.sh` was re-run and relinked the hooks. The collector was restarted through `workflowlive open`. `collector.sock` is `srw-------`, the data dir is 700, and EvidenceAtlas `git status` is clean.
+
+**Review follow-up (2026-11-28).**
+
+- **Private directory from the first write.** `config::secure_dir` creates the data dir as 0700, or tightens an existing looser one to 0700, and fails if it can't. It is now called by every writer before its first write: the hook spool, the registry update used by the installer, the auto-start claim, the store and the collector.
+- **Tests.**
+  - `first_spooled_event_makes_a_loose_data_dir_private`: a 0775 dir becomes 0700 on the hook's first spool, and the spool file is 0600. A brand-new dir created by the hook is 0700. No collector ever ran.
+  - `installer_registration_makes_the_data_dir_private`: the same holds for registration.
+- **Trust boundary, documented in the README.** The socket's 0600 permissions in a 0700 dir authenticate *the local user*, not the `workflowlive` executable. Any process running as that user is trusted, as it can already read the token and data. This is not a cryptographic collector identity. Other users, web pages and TCP-port squatters are excluded.

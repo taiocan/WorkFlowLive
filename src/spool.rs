@@ -118,16 +118,7 @@ fn open_private(path: &Path, append: bool) -> std::io::Result<File> {
 }
 
 fn ensure_dir(dir: &Path) -> std::io::Result<()> {
-    if !dir.is_dir() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        }
-        #[cfg(not(unix))]
-        fs::create_dir_all(dir)?;
-    }
-    Ok(())
+    crate::config::secure_dir(dir)
 }
 
 /// Run `f` while holding the spool lock.

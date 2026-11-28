@@ -34,13 +34,33 @@ pub fn read_token() -> Option<String> {
     (t.len() >= 32).then_some(t)
 }
 
+/// Create the data dir owner-only (0700), or tighten an existing one to 0700. Called by every
+/// writer — hook spool, installer/registry, auto-start, collector — before its first write, so
+/// the directory is private even if no collector has ever run. Fails if it can't be made private.
+pub fn secure_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !dir.is_dir() {
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        let mode = fs::metadata(dir)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(dir)?;
+    Ok(())
+}
+
 /// Read or create the token (server side), mode 0600.
 pub fn ensure_token() -> std::io::Result<String> {
     if let Some(t) = read_token() {
         return Ok(t);
     }
     let dir = data_dir();
-    fs::create_dir_all(&dir)?;
+    secure_dir(&dir)?;
     let mut buf = [0u8; 24];
     fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
     let token: String = buf.iter().map(|b| format!("{b:02x}")).collect();

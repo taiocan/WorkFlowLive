@@ -345,7 +345,7 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
     let sock = workflowlive::launch::socket_path(&dir);
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        config::secure_dir(&dir)?;
         let _ = std::fs::remove_file(&sock); // stale: we hold the single-instance lock
         let ul = tokio::net::UnixListener::bind(&sock)?;
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;

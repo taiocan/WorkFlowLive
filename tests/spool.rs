@@ -264,3 +264,20 @@ fn real_hooks_racing_a_draining_collector_lose_nothing() {
     eprintln!("race: {} events, {drains} drains while writing", ids.len());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn first_spooled_event_makes_a_loose_data_dir_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, data, p, _) = setup("perms"); // registering created the dir
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o775)).unwrap();
+    hook(&data, free_port(), &json!({"session_id":"perm1","cwd":p.to_string_lossy(),"hook_event_name":"Stop"}), &[]);
+    let mode = |f: &Path| std::fs::metadata(f).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&data), 0o700, "tightened before the first spool write, no collector involved");
+    assert_eq!(mode(&data.join("spool.jsonl")), 0o600);
+    // A brand-new data dir created by the hook is private from the start.
+    let fresh = root.join("fresh/data");
+    hook(&fresh, free_port(), &json!({"session_id":"perm2","cwd":p.to_string_lossy(),"hook_event_name":"Stop"}), &[]);
+    assert_eq!(mode(&fresh), 0o700);
+    assert!(!data.join("collector.sock").exists() && !data.join("token").exists(), "no collector ever ran");
+    let _ = std::fs::remove_dir_all(&root);
+}

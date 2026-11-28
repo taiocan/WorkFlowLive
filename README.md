@@ -137,6 +137,11 @@ A task label is the agent's own short title for a step. If a label itself is sen
 **Security.**
 - The server binds to 127.0.0.1 only.
 - **Hooks deliver over a Unix socket, `collector.sock`, in the data directory.** The socket is mode 0600 and the collector sets the directory to 0700, so only your user can create or connect to it. Its location therefore proves it is the collector, and hooks send no token at all. Neither events nor credentials go to the TCP port, so a program squatting on port 8765 receives nothing from hooks. Auto-start and `open` also identify the collector through this socket. One limit: socket paths are limited to about 100 characters, so keep `WFL_DATA_DIR` short.
+- **Private data directory from the first write.** Every writer makes the data directory owner-only (`700`) before its first write: the hook's spool, the installer's registry update, the auto-start, and the collector. A looser existing directory is tightened, and a new one is created as `700`. This holds even if no collector has ever run.
+- **Trust boundary: your own user account.** WorkFlow Live is a single-user, local tool.
+  - The socket's permissions prove that whoever listens on it runs as your user, but not that it is the genuine `workflowlive` executable. There is no cryptographic identity for the collector.
+  - Any process running as your user can read the token, the spool and the event log, and could stand in for the collector. That is the same trust you already give that user's other programs.
+  - Other local users, web pages (Host and Origin checks, the token) and anything listening on the TCP port are kept out.
 - On TCP, `POST /events` (used by `workflowlive sim`) and `/assign` (used by the dashboard) require the bearer token in `token` (mode 0600).
 - Host is checked (anti DNS-rebinding) and Origin is checked (anti CSRF).
 - Bodies are limited to 64 KB, a strict CSP is applied, and all labels are rendered as text.

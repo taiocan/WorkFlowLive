@@ -71,7 +71,7 @@ pub fn probe_tcp(port: u16, timeout: Duration) -> Probe {
 /// Claim the right to attempt a start now. True for at most one caller per `START_BACKOFF`
 /// across all processes; increments the persistent attempt counter in `autostart.stamp`.
 pub fn claim_start(data_dir: &Path) -> bool {
-    if fs::create_dir_all(data_dir).is_err() {
+    if crate::config::secure_dir(data_dir).is_err() {
         return false;
     }
     let Ok(lock) = OpenOptions::new().create(true).truncate(false).write(true).open(data_dir.join(LOCK)) else { return false };

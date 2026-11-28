@@ -90,7 +90,7 @@ pub fn load(data_dir: &Path) -> Result<Registry, String> {
 /// Apply `f` to the registry under the exclusive update lock and publish atomically.
 /// Returns whatever `f` returns; nothing is written if `f` reports no change.
 fn update<T>(data_dir: &Path, f: impl FnOnce(&mut Registry) -> (T, bool)) -> Result<T, String> {
-    fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    crate::config::secure_dir(data_dir).map_err(|e| format!("cannot secure {}: {e}", data_dir.display()))?;
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -212,6 +212,19 @@ mod tests {
         assert_eq!(a.path, fs::canonicalize(&real).unwrap().to_string_lossy());
         // A session cwd through the link resolves to the registered path.
         assert_eq!(crate::state::repo_root(&link.join(".").to_string_lossy()), a.path);
+    }
+
+    #[test]
+    fn installer_registration_makes_the_data_dir_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tmp("data");
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o775)).unwrap();
+        let root = tmp("projects");
+        register(&data, &repo(&root, "a"), 1).unwrap();
+        assert_eq!(fs::metadata(&data).unwrap().permissions().mode() & 0o777, 0o700);
+        let fresh = data.join("nested/new");
+        register(&fresh, &root.join("a"), 1).unwrap();
+        assert_eq!(fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
     #[test]
