@@ -1,0 +1,48 @@
+# PROJECT-DASHBOARD — Work Orders
+
+Make WorkFlow Live **per project**: open VS Code, start or `/resume` a Claude (later Codex) session, and the project's own dashboard is up to date, including earlier work in its active initiatives.
+
+## Guarantees (outrank every feature)
+
+1. **Isolation:** a project dashboard never exposes another project's activity. This is enforced server-side for state, SSE, history and assignment.
+2. **Observability:** missing, delayed, rejected or discarded events are never presented as complete history. Any loss is counted, its reason is recorded, and it is shown.
+
+## Architecture (decided)
+
+- **One collector, shared.** Data is partitioned by a stable `project_id`.
+- **Opt-in project registry.** Only registered projects are monitored. `~/projects` is no longer scanned by default.
+- **Auto-start on `SessionStart`,** for registered projects only. It is idempotent and non-blocking, and the single-instance lock guarantees one collector at most.
+- **`workflowlive open`** is a convenience command that prints the project link. Collection never depends on it, and no browser is opened automatically.
+- **No new services, databases or layers.** Hooks stay fail-open.
+
+## Boundary
+
+WorkFlow Live stays outside CodeOS governance. These WOs carry no Codeos gate lines, and nothing here writes to governed artifacts of other projects. This README uses the CodeOS backlog convention only so that WorkFlow Live can display its own backlog.
+
+## Execution order
+
+P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10. P2 and P5 can also proceed independently. `After` is planning order only.
+
+## Work orders
+
+| WO | Kind | Deliverable | After | Status |
+|---|---|---|---|---|
+| [WO-P1](WO-P1-vscode-pilot.md) | HUMAN+OPS | VS Code pilot verified | — | PENDING |
+| [WO-P2](WO-P2-wo-history-and-retention.md) | PRODUCT | WO history with a stated retention policy | — | PENDING |
+| [WO-P3](WO-P3-project-registry.md) | PRODUCT | Opt-in project registry with stable project IDs | — | PENDING |
+| [WO-P4](WO-P4-isolated-project-dashboard.md) | PRODUCT | Server-side isolated per-project dashboard | P3 | PENDING |
+| [WO-P5](WO-P5-durable-spool.md) | PRODUCT | Durable spool with explicit, measured loss | — | PENDING |
+| [WO-P6](WO-P6-auto-start.md) | PRODUCT | Auto-start collector on SessionStart | P3, P5 | PENDING |
+| [WO-P7](WO-P7-open-command.md) | PRODUCT | `workflowlive open` + install on PATH | P4, P6 | PENDING |
+| [WO-P8](WO-P8-resume-continuity.md) | PRODUCT | Resume continuity (only if P1 finds a defect) | P1 | PENDING |
+| [WO-P9](WO-P9-multi-project-soak.md) | OPS | Multi-project soak | P1–P8 | PENDING |
+| [WO-P10](WO-P10-codex-live-run.md) | HUMAN+OPS | Codex live run | P6, 2026-12-02 | PENDING |
+
+This table is the only place WO status is kept, and front matter must match it.
+
+## Exclusions
+
+- Per-project storage folders (partitioning is logical, by `project_id`).
+- Per-project processes and ports.
+- Opening a browser automatically.
+- Transcript backfill.
