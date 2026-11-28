@@ -104,6 +104,6 @@ A task label is the agent's own short title for a step. If a label itself is sen
 | WO-00 Feasibility spike | Done: `docs/WO-00-spike-findings.md` |
 | WO-01 Contract + collector | Done. Adds progress events, agent-process reconciliation and a session cap. |
 | WO-02 Dashboard + SSE | Done: verified in headless Chromium |
-| WO-03 Claude adapter | Real headless sessions verified, including SIGKILL reconciliation. Interactive terminal (tmux TUI) session verified in EvidenceAtlas with `--enable-task-tools`: 3 tasks tracked through working → waiting_user → ended. **Pending: a VS Code session in EvidenceAtlas.** |
+| WO-03 Claude adapter | Real headless sessions verified, including SIGKILL reconciliation. Interactive terminal (tmux TUI) session verified in EvidenceAtlas with `--enable-task-tools`: 3 tasks tracked through working → waiting_user → ended. VS Code panel session verified (WO-P1). |
 | WO-04 Codex adapter | Investigation done. The convention is implemented and verified through the real hook. **Pending: a real Codex model run, blocked by the Codex usage limit until 2026-12-02.** |
 | WO-05 Multi-project + resilience | Multi-project scanning, recovery and bounded storage verified. Pending: run against all projects. |

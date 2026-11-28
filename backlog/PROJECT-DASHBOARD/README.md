@@ -27,7 +27,7 @@ P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10. 
 
 | WO | Kind | Deliverable | After | Status |
 |---|---|---|---|---|
-| [WO-P1](WO-P1-vscode-pilot.md) | HUMAN+OPS | VS Code pilot verified | — | PENDING |
+| [WO-P1](WO-P1-vscode-pilot.md) | HUMAN+OPS | VS Code pilot verified | — | DONE |
 | [WO-P2](WO-P2-wo-history-and-retention.md) | PRODUCT | WO history with a stated retention policy | — | PENDING |
 | [WO-P3](WO-P3-project-registry.md) | PRODUCT | Opt-in project registry with stable project IDs | — | PENDING |
 | [WO-P4](WO-P4-isolated-project-dashboard.md) | PRODUCT | Server-side isolated per-project dashboard | P3 | PENDING |
