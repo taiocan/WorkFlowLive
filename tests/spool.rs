@@ -197,3 +197,60 @@ fn rejected_events_are_counted_not_spooled() {
     drop(srv);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn real_hooks_racing_a_draining_collector_lose_nothing() {
+    let (root, data, p, id) = setup("race");
+    let port = free_port();
+    let dead = free_port();
+    // Collector draining every 100 ms; its stderr reports each recovered batch.
+    let log = root.join("collector.log");
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_workflowlive"))
+        .env("WFL_DATA_DIR", &data)
+        .env("WFL_PORT", port.to_string())
+        .env("WFL_TICK_MS", "100")
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let srv = Server { child, port, token: String::new() };
+    let t0 = Instant::now();
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // 8 parallel writers × 100 real hook processes, all spooling (they post to a dead port)
+    // into the same data dir the collector is draining.
+    let (writers, per) = (8, 100);
+    std::thread::scope(|s| {
+        for w in 0..writers {
+            let (data, p) = (&data, &p);
+            s.spawn(move || {
+                for i in 0..per {
+                    hook(data, dead, &json!({"session_id":format!("race{w}"),"cwd":p.to_string_lossy(),"hook_event_name":"PostToolUse",
+                        "tool_name":"TaskCreate","tool_use_id":format!("tu-{w}-{i}"),"tool_response":{"task":{"id":i.to_string(),"subject":format!("S{i}")}}}), &[]);
+                }
+            });
+        }
+    });
+    let v = wait_state(srv.port, &id, |v| (0..writers).all(|w| find(v, &format!("race{w}")).is_some_and(|s| s["blocks"].as_array().unwrap().len() == per)));
+    assert!(sessions(&v).iter().all(|s| s.get("lost").is_none()), "no losses recorded");
+    let t0 = Instant::now();
+    while data.join("spool.jsonl").exists() || data.join("spool.draining").exists() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "spool never fully drained");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(srv);
+    let ids: Vec<String> = std::fs::read_to_string(data.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["event_id"].as_str().unwrap().to_string())
+        .collect();
+    let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+    assert_eq!((ids.len(), unique.len()), (writers * per, writers * per), "every event exactly once in the log");
+    assert_eq!(workflowlive::spool::load_stats(&data), Default::default());
+    let drains = std::fs::read_to_string(&log).unwrap().matches("recovered").count();
+    assert!(drains >= 5, "drains interleaved with the writers: only {drains}");
+    eprintln!("race: {} events, {drains} drains while writing", ids.len());
+    let _ = std::fs::remove_dir_all(&root);
+}

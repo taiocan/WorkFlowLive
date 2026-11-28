@@ -384,4 +384,50 @@ mod tests {
         let b = take(&d).unwrap().unwrap();
         assert_eq!((b.events.len(), b.unreadable), (200, 0));
     }
+
+    #[test]
+    fn writers_racing_a_continuous_drainer_lose_nothing() {
+        // The drainer renames the spool under the same lock writers hold for their whole
+        // open-append-fsync, so every event lands either in a taken batch or in the next spool.
+        let d = tmp();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (mut got, mut batches) = (Vec::new(), 0);
+        std::thread::scope(|s| {
+            let writers: Vec<_> = (0..8)
+                .map(|t| {
+                    let d = &d;
+                    s.spawn(move || {
+                        for i in 0..500 {
+                            spool_event(d, &ev(&format!("w{t}"), i), DEFAULT_MAX_BYTES, 0).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            let drainer = s.spawn(|| {
+                let mut out = Vec::new();
+                let mut n = 0;
+                loop {
+                    let finished = done.load(Ordering::SeqCst);
+                    while let Some(b) = take(&d).unwrap() {
+                        out.extend(b.events.iter().map(|e| e.event_id.clone()));
+                        n += 1;
+                        ack(&d, b, 0).unwrap();
+                    }
+                    if finished {
+                        return (out, n);
+                    }
+                }
+            });
+            for w in writers {
+                w.join().unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+            (got, batches) = drainer.join().unwrap();
+        });
+        let unique: std::collections::BTreeSet<_> = got.iter().collect();
+        assert_eq!((got.len(), unique.len()), (4000, 4000), "every event exactly once");
+        assert!(batches > 10, "the race was exercised: only {batches} batches");
+        assert_eq!(load_stats(&d), Stats::default(), "nothing counted as lost");
+        assert!(!d.join(SPOOL).exists() && !d.join(DRAINING).exists());
+    }
 }

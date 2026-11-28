@@ -82,3 +82,10 @@ Both are within the existing budget.
 **Also fixed:** the shared test helper (`tests/common`) now releases its probe port before starting the server.
 
 **Pilot:** the collector was restarted on this build. The EvidenceAtlas hooks use the rebuilt `wfl-hook`, so events during a collector outage are now spooled. The current pilot data shows no losses.
+
+**Concurrency check (review follow-up, 2026-11-28).** The risk: a hook appends to the spool after the collector has renamed and read it, and the event is deleted with the drained file.
+
+- **Protocol.** Writers acquire `spool.lock` *before* opening `spool.jsonl`, and they append, fsync and close before releasing it. `take` renames only while holding the same lock. A writer therefore either finishes before the rename, or opens a fresh `spool.jsonl` after it. It never writes to a taken batch.
+- **Unit stress** (`writers_racing_a_continuous_drainer_lose_nothing`): 8 writer threads × 500 events race a thread that takes and acknowledges batches continuously. Result: all 4,000 collected, each exactly once, more than 10 batches, no recorded losses, no files left. PASS.
+- **Real processes** (`tests/spool.rs` `real_hooks_racing_a_draining_collector_lose_nothing`): 8 parallel streams × 100 real `wfl-hook` processes spool into the data dir that a real collector drains every 100 ms (the `WFL_TICK_MS` test setting). Result: **99 drains interleaved with the writes**, 800 log events and 800 unique, all 8 sessions complete with 100 blocks each, no losses, spool fully drained. PASS.
+- **Mutation check.** With writers opening the spool before taking the lock (the reviewed race), the unit stress test fails with only 1,446 of 4,000 events surviving. The test detects the failure mode, and the real code is not affected by it.

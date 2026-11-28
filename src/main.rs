@@ -189,7 +189,9 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
                 ps.iter().map(|p| (p.id.clone(), serde_json::to_string(p).unwrap_or_default())).collect()
             };
             let mut last = sigs(&app.projects.read().unwrap());
-            let mut tick = tokio::time::interval(RESCAN_EVERY);
+            // `WFL_TICK_MS` (≥100) shortens the rescan/drain interval for tests.
+            let every = std::env::var("WFL_TICK_MS").ok().and_then(|v| v.parse::<u64>().ok()).map(|ms| Duration::from_millis(ms.max(100))).unwrap_or(RESCAN_EVERY);
+            let mut tick = tokio::time::interval(every);
             let mut n: u64 = 0;
             let mut registry_error: Option<String> = None;
             loop {
