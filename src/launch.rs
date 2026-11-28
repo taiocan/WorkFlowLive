@@ -1,8 +1,9 @@
 //! Finding and starting the collector — shared by the hook (auto-start, WO-P6) and
 //! `workflowlive open` (WO-P7).
 //!
-//! * `probe` checks that the service on the port *is* a WorkFlow Live collector (`GET /health`),
-//!   not merely that something listens there.
+//! * `probe` asks the collector's Unix socket in the data dir (`GET /health`). Only this user can
+//!   create that socket, so an answer there *is* our collector — no port, no token involved.
+//! * `probe_tcp` only tells whether something else holds the dashboard port.
 //! * `start_detached` is throttled across all processes: a start is only attempted by whoever
 //!   wins a non-blocking lock and finds no attempt in the last `START_BACKOFF`. The collector's
 //!   own single-instance lock still settles any remaining race.
@@ -29,12 +30,13 @@ pub enum Probe {
     Nothing,
 }
 
-pub fn probe(port: u16, timeout: Duration) -> Probe {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut s) = TcpStream::connect_timeout(&addr, timeout) else { return Probe::Nothing };
-    let _ = s.set_read_timeout(Some(timeout));
-    let _ = s.set_write_timeout(Some(timeout));
-    let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+/// The collector's ingestion socket: `<data_dir>/collector.sock` (0600, in a 0700 dir).
+pub fn socket_path(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join("collector.sock")
+}
+
+fn health<S: Read + Write>(mut s: S, host: &str) -> Probe {
+    let req = format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     if s.write_all(req.as_bytes()).is_err() {
         return Probe::Other;
     }
@@ -46,6 +48,24 @@ pub fn probe(port: u16, timeout: Duration) -> Probe {
     } else {
         Probe::Other
     }
+}
+
+/// Is our collector running for this data dir? Asked over its Unix socket only.
+pub fn probe(data_dir: &Path, timeout: Duration) -> Probe {
+    let Ok(s) = std::os::unix::net::UnixStream::connect(socket_path(data_dir)) else { return Probe::Nothing };
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(timeout));
+    health(s, "localhost")
+}
+
+/// What holds the dashboard TCP port: our collector, something else, or nothing.
+/// Never sends anything but `GET /health`.
+pub fn probe_tcp(port: u16, timeout: Duration) -> Probe {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(s) = TcpStream::connect_timeout(&addr, timeout) else { return Probe::Nothing };
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(timeout));
+    health(s, &format!("127.0.0.1:{port}"))
 }
 
 /// Claim the right to attempt a start now. True for at most one caller per `START_BACKOFF`
@@ -135,8 +155,8 @@ mod tests {
                 let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
             }
         });
-        assert_eq!(probe(port, Duration::from_millis(200)), Probe::Other);
+        assert_eq!(probe_tcp(port, Duration::from_millis(200)), Probe::Other);
         h.join().unwrap();
-        assert_eq!(probe(port, Duration::from_millis(50)), Probe::Nothing);
+        assert_eq!(probe_tcp(port, Duration::from_millis(50)), Probe::Nothing);
     }
 }

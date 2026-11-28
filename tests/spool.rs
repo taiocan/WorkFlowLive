@@ -188,16 +188,21 @@ fn crash_between_apply_and_ack_replays_without_duplicates_or_gaps() {
 #[test]
 fn rejected_events_are_counted_not_spooled() {
     let (root, data, p, id) = setup("reject");
-    let srv = start(&data);
-    // A wrong token makes the collector refuse the event (401): counted as rejected, not retried.
-    std::fs::write(data.join("token"), "x".repeat(48)).unwrap();
+    // Stand in for a collector that refuses every event (422) on the hooks' Unix socket.
+    std::fs::create_dir_all(&data).unwrap();
+    let l = std::os::unix::net::UnixListener::bind(workflowlive::launch::socket_path(&data)).unwrap();
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let mut b = [0u8; 4096];
+            let _ = std::io::Read::read(&mut c, &mut b);
+            let _ = c.write_all(b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
     // (Not a SessionStart: in an enabled project that one is spooled before posting — WO-P6.)
-    hook(&data, srv.port, &json!({"session_id":"rejected1","cwd":p.to_string_lossy(),"hook_event_name":"Stop"}), &[]);
-    assert!(spool_lines(&data).is_empty());
+    hook(&data, free_port(), &json!({"session_id":"rejected1","cwd":p.to_string_lossy(),"hook_event_name":"Stop"}), &[]);
+    assert!(spool_lines(&data).is_empty(), "refused events are not retried");
     assert_eq!(workflowlive::spool::load_stats(&data).project(&id).rejected, 1);
-    let v = wait_state(srv.port, &id, |v| v["projects"][0]["lost"]["rejected"] == 1);
-    assert!(find(&v, "rejected").is_none(), "the session itself never reached the collector");
-    drop(srv);
+    assert_eq!(workflowlive::spool::load_stats(&data).session("claude:rejected1").unwrap().rejected, 1);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -222,8 +227,10 @@ fn real_hooks_racing_a_draining_collector_lose_nothing() {
         assert!(t0.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(50));
     }
-    // 8 parallel writers × 100 real hook processes, all spooling (they post to a dead port)
-    // into the same data dir the collector is draining.
+    // Hide the collector's ingestion socket (it keeps listening on the renamed path): hooks can't
+    // deliver, so all 8 × 100 real hook processes spool into the dir the collector is draining.
+    let sock = workflowlive::launch::socket_path(&data);
+    std::fs::rename(&sock, data.join("hidden.sock")).unwrap();
     let (writers, per) = (8, 100);
     std::thread::scope(|s| {
         for w in 0..writers {

@@ -225,8 +225,7 @@ fn a_foreign_service_on_the_port_is_not_mistaken_for_the_collector() {
     hook(&env, &start_ev(&env, "foreign1"));
     std::thread::sleep(Duration::from_millis(500));
     let reqs = seen.lock().unwrap().clone();
-    assert!(reqs.iter().all(|r| r.starts_with("GET /health")), "only the identity probe reached it: {reqs:?}");
-    assert!(reqs.iter().all(|r| !r.contains("Bearer")), "the token never went to the foreign service");
+    assert!(reqs.is_empty(), "hooks never talk to the TCP port at all: {reqs:?}");
     assert_eq!(workflowlive::launch::start_attempts(&env.data), 1, "a start was attempted (it cannot bind)");
     assert!(collectors(&env.data).is_empty(), "the started collector could not bind and exited");
     let spool = std::fs::read_to_string(env.data.join("spool.jsonl")).unwrap();
@@ -250,4 +249,60 @@ fn start_throttle_holds_across_concurrent_hook_processes() {
     wait_until("all 20 tasks shown", 15, || {
         all_sessions(&state(&env)).iter().any(|s| s["blocks"].as_array().is_some_and(|b| b.len() == 20))
     });
+}
+
+/// Security regression (review of P7): ordinary events and credentials must never reach a
+/// foreign listener on the dashboard port — whether or not our collector runs.
+#[test]
+fn hooks_never_send_events_or_credentials_to_a_foreign_listener() {
+    use std::io::Read;
+    let mut env = setup("squat", true);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    env.port = l.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen2 = seen.clone();
+    std::thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut b = vec![0u8; 8192];
+            let n = c.read(&mut b).unwrap_or(0);
+            seen2.lock().unwrap().push(String::from_utf8_lossy(&b[..n]).to_string());
+            let _ = std::io::Write::write_all(&mut c, b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let token = "t0ken-must-never-leak-0123456789abcdef0123";
+    std::fs::create_dir_all(&env.data).unwrap();
+    std::fs::write(env.data.join("token"), token).unwrap();
+    // 1. No collector (it can't bind the squatted port): a whole session of ordinary events.
+    hook(&env, &start_ev(&env, "sq1"));
+    for i in 1..=5 {
+        hook(&env, &task_ev(&env, "sq1", i));
+    }
+    hook(&env, &json!({"session_id":"sq1","cwd":env.proj.to_string_lossy(),"hook_event_name":"Stop"}));
+    // 2. Our collector on another port, hooks still configured with the squatted port.
+    let real_port = free_port();
+    let srv = Command::new(env!("CARGO_BIN_EXE_workflowlive"))
+        .arg("serve")
+        .env("WFL_DATA_DIR", &env.data)
+        .env("WFL_PORT", real_port.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("real collector up", 10, || up(real_port));
+    for i in 6..=8 {
+        hook(&env, &task_ev(&env, "sq1", i));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let reqs = seen.lock().unwrap().clone();
+    assert!(reqs.is_empty(), "the foreign listener received nothing at all: {reqs:?}");
+    // And the events were not lost: all 8 tasks reached our collector (spool + direct delivery).
+    let real = Env { root: env.root.join("unused"), data: env.data.clone(), proj: env.proj.clone(), id: env.id.clone(), port: real_port };
+    wait_until("all events at the real collector", 10, || {
+        all_sessions(&state(&real)).iter().any(|s| s["blocks"].as_array().is_some_and(|b| b.len() == 8))
+    });
+    std::mem::forget(real); // shares env's data dir; env's Drop cleans up
+    let mut srv = srv;
+    let _ = srv.kill();
+    let _ = srv.wait();
 }

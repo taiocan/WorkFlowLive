@@ -180,7 +180,8 @@ fn open(args: &[String]) -> i32 {
         }
         true
     };
-    match launch::probe(port, Duration::from_millis(300)) {
+    let local_up = || launch::probe(&dir, Duration::from_millis(300)) == Probe::Ours;
+    match if local_up() { Probe::Ours } else { launch::probe_tcp(port, Duration::from_millis(300)) } {
         Probe::Ours => {}
         Probe::Other => {
             eprintln!("workflowlive: port {port} is used by another program, not WorkFlow Live. Stop it or set WFL_PORT.");
@@ -190,7 +191,7 @@ fn open(args: &[String]) -> i32 {
             if let Ok(exe) = std::env::current_exe() {
                 launch::start_detached(&exe, &dir); // throttled; a concurrent start is just awaited
             }
-            if !wait("starting the collector", 5, &|| launch::probe(port, Duration::from_millis(300)) == Probe::Ours) {
+            if !wait("starting the collector", 5, &local_up) {
                 eprintln!("workflowlive: the collector did not start. Run `workflowlive serve` to see why.");
                 return 1;
             }
@@ -337,6 +338,29 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     eprintln!("workflowlive: http://127.0.0.1:{port}");
+
+    // Hook ingestion over a Unix socket in the data dir (security, see `post_local_event`).
+    // Only this user can create files in the (0700) data dir or connect to the (0600) socket,
+    // so the socket's location authenticates the collector to hooks, and hooks need no token.
+    let sock = workflowlive::launch::socket_path(&dir);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let _ = std::fs::remove_file(&sock); // stale: we hold the single-instance lock
+        let ul = tokio::net::UnixListener::bind(&sock)?;
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+        let local = Router::new()
+            .route("/health", get(|| async { asset(workflowlive::launch::HEALTH_BODY, "text/plain; charset=utf-8") }))
+            .route("/events", post(post_local_event))
+            .layer(DefaultBodyLimit::max(MAX_BODY))
+            .with_state(app.clone());
+        let mut stop = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            let _ = axum::serve(ul, local).with_graceful_shutdown(async move {
+                let _ = stop.wait_for(|v| *v).await;
+            }).await;
+        });
+    }
     let mut sig_rx = shutdown_tx.subscribe();
     let server = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
@@ -362,6 +386,7 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
     let st = app.state.lock().unwrap();
     let _ = app.store.lock().unwrap().checkpoint(&st);
     eprintln!("workflowlive: stopped (state checkpointed)");
+    let _ = std::fs::remove_file(&sock);
     drop(lock);
     Ok(())
 }
@@ -646,6 +671,16 @@ async fn post_event(Ax(app): Ax<Shared>, h: HeaderMap, body: Bytes) -> Response 
     if let Some(r) = guard_write(&app, &h) {
         return r;
     }
+    accept_event(&app, &body)
+}
+
+/// `POST /events` on the Unix socket: the hooks' path. No token is involved — access is limited
+/// by the socket's file permissions (owner only), so no credential can reach a foreign listener.
+async fn post_local_event(Ax(app): Ax<Shared>, body: Bytes) -> Response {
+    accept_event(&app, &body)
+}
+
+fn accept_event(app: &App, body: &[u8]) -> Response {
     let Ok(e) = serde_json::from_slice::<Event>(&body) else { return err(StatusCode::BAD_REQUEST, "bad event") };
     let e = match e.sanitize() {
         Ok(e) => e,
@@ -654,7 +689,7 @@ async fn post_event(Ax(app): Ax<Shared>, h: HeaderMap, body: Bytes) -> Response 
     if matches!(e.kind, Kind::Assign { .. }) {
         return err(StatusCode::FORBIDDEN, "assignments only via /assign");
     }
-    match ingest(&app, e) {
+    match ingest(app, e) {
         Ok(true) => StatusCode::ACCEPTED.into_response(),
         Ok(false) => StatusCode::OK.into_response(), // duplicate
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "store"),

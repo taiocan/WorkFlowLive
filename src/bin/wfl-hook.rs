@@ -66,9 +66,11 @@ fn observe(provider: Provider) {
         }
         let Ok(body) = serde_json::to_vec(&event) else { return };
         let dir = config::data_dir();
-        let port = config::port();
         let registered = || event.cwd.as_deref().is_some_and(|c| is_registered(&dir, c));
-        let post = || config::read_token().and_then(|t| client::post_json(port, "/events", &t, &body, POST_TIMEOUT));
+        // Delivery goes only to the collector's owner-only Unix socket: no TCP port and no token,
+        // so neither events nor credentials can reach a foreign listener (security review, P7).
+        let sock = launch::socket_path(&dir);
+        let post = || client::post_json_unix(&sock, "/events", &body, POST_TIMEOUT);
 
         // WO-P6: a session starting in an enabled project brings the collector up. The event is
         // made durable first, so whether or not the collector is up yet, it is never lost.
@@ -77,7 +79,7 @@ fn observe(provider: Provider) {
                 let _ = post(); // couldn't spool: at least try to deliver directly
                 return;
             }
-            if collector_up(port) {
+            if collector_up(&dir) {
                 let _ = post(); // immediate display; the spooled copy is deduplicated on drain
             } else {
                 autostart(&dir);
@@ -85,7 +87,6 @@ fn observe(provider: Provider) {
             return;
         }
 
-        // No token yet means no collector has ever run: keep the event for when one does.
         let code = post();
         let _ = match code {
             Some(200..=299) => Ok(()),
@@ -110,9 +111,9 @@ fn is_registered(dir: &Path, cwd: &str) -> bool {
     registry::load(dir).is_ok_and(|r| r.get(&root).is_some())
 }
 
-/// Is a WorkFlow Live collector (not just anything) answering on the port?
-fn collector_up(port: u16) -> bool {
-    launch::probe(port, PROBE_TIMEOUT) == launch::Probe::Ours
+/// Is our collector answering on its Unix socket?
+fn collector_up(dir: &Path) -> bool {
+    launch::probe(dir, PROBE_TIMEOUT) == launch::Probe::Ours
 }
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(20);

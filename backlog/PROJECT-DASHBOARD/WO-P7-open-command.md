@@ -59,3 +59,21 @@ Slash-command or extension packaging.
   - `./install.sh` installed the binaries.
   - `relink` re-pointed EvidenceAtlas's 8 Claude and 5 Codex hooks to `/home/rimo/.local/bin/wfl-hook`. The task-tools setting was kept, and EvidenceAtlas `git status` is clean.
   - The hand-started pilot collector (an old binary without `/health`) was stopped. `workflowlive open` started its replacement from `~/.local/bin`, in its own session.
+
+**Security follow-up: collector authentication (review of P7, 2026-11-28).**
+
+- **The gap.** Ordinary hook events were POSTed to `127.0.0.1:<port>` with the bearer token, with no check of who was listening. A foreign process holding the port would receive both events and the token. A recognizable `/health` answer is not proof of identity either.
+- **The fix.** It adds no new infrastructure.
+  - The collector also serves `POST /events` and `GET /health` on a Unix socket, `<data_dir>/collector.sock`. The socket is 0600; the collector sets the data dir to 0700 before binding, and the stale socket is replaced under the single-instance lock.
+  - Hooks deliver **only** to that socket and send **no token**.
+  - The auto-start probe and `workflowlive open` identify the collector through the same socket. Only this user can create a socket in that directory, so an answer there is our collector.
+  - The TCP port now carries only the dashboard, `/assign` and `sim` (still token-protected).
+  - `open` uses a TCP `/health` probe only to report that a foreign program holds the port.
+- **Regression test** `tests/autostart.rs` `hooks_never_send_events_or_credentials_to_a_foreign_listener`. A foreign listener holds the configured port and answers 202 to everything, and the token file holds a known value.
+  1. With no collector, a whole session goes through the hooks: a start, 5 tasks and a stop.
+  2. A real collector then runs on another port while the hooks keep the squatted port configured.
+  - Result: the foreign listener received **nothing**. All 8 tasks reached the real collector through the spool and direct delivery. PASS.
+- **Mutation check.** Putting back TCP+token delivery makes the test fail. The listener then receives `POST /events … Authorization: Bearer t0ken-must-never-leak…`.
+- **Other tests changed.** The P6 foreign-service test now asserts that the TCP listener receives no requests at all. The spool rejection test uses a stand-in socket that answers 422. The race test hides the socket by renaming it, so hooks spool while the collector drains: 176 drains interleaved with 800 writes, every event exactly once.
+- **Hook latency** (release, socket delivery, 300 calls each): SessionStart median 1.96 ms, p99 2.81 ms; other events median 1.64 ms, p99 2.40 ms; first SessionStart, which starts the collector, 3.27 ms. Well under the 20 ms limit.
+- **Pilot.** `./install.sh` was re-run and relinked the hooks. The collector was restarted through `workflowlive open`. `collector.sock` is `srw-------`, the data dir is 700, and EvidenceAtlas `git status` is clean.

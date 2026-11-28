@@ -136,7 +136,8 @@ A task label is the agent's own short title for a step. If a label itself is sen
 
 **Security.**
 - The server binds to 127.0.0.1 only.
-- `POST /events` and `/assign` require the bearer token in `token` (mode 0600).
+- **Hooks deliver over a Unix socket, `collector.sock`, in the data directory.** The socket is mode 0600 and the collector sets the directory to 0700, so only your user can create or connect to it. Its location therefore proves it is the collector, and hooks send no token at all. Neither events nor credentials go to the TCP port, so a program squatting on port 8765 receives nothing from hooks. Auto-start and `open` also identify the collector through this socket. One limit: socket paths are limited to about 100 characters, so keep `WFL_DATA_DIR` short.
+- On TCP, `POST /events` (used by `workflowlive sim`) and `/assign` (used by the dashboard) require the bearer token in `token` (mode 0600).
 - Host is checked (anti DNS-rebinding) and Origin is checked (anti CSRF).
 - Bodies are limited to 64 KB, a strict CSP is applied, and all labels are rendered as text.
 
