@@ -59,6 +59,8 @@ pub struct Initiative {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Project {
+    /// Stable id derived from the canonical repository path (`registry::project_id`).
+    pub id: String,
     pub repo: String,
     pub name: String,
     pub backlog_dir: Option<String>,
@@ -278,7 +280,7 @@ pub fn scan_project(repo: &Path) -> Project {
             initiatives.extend(dirs.iter().filter_map(|d| scan_initiative(d)));
         }
     }
-    Project { repo: repo_s, name, backlog_dir: backlog.map(|b| b.to_string_lossy().into_owned()), initiatives }
+    Project { id: crate::registry::project_id(&repo_s), repo: repo_s, name, backlog_dir: backlog.map(|b| b.to_string_lossy().into_owned()), initiatives }
 }
 
 /// Child directories of `root` that contain a backlog.

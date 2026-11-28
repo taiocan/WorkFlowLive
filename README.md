@@ -11,14 +11,20 @@ cargo build --release      # target/release/workflowlive (~1 MB), target/release
 cargo test
 ```
 
-## Run (pilot: EvidenceAtlas)
+## Run
 
 ```sh
-./target/release/workflowlive --project /home/rimo/projects/EvidenceAtlas
+./target/release/wfl-hook install-claude /home/rimo/projects/EvidenceAtlas --enable-task-tools   # enables the project
+./target/release/workflowlive
 # open http://127.0.0.1:8765
 ```
 
-- `--project PATH` can be repeated. `--projects-root PATH` scans every child folder that has `backlog/` or `maintenance/backlog/`. With no flags it scans `~/projects`.
+- **Only enabled projects are monitored.** Installing hooks registers the project in `projects.json` in the data directory, and the collector rereads that file every 10 s. Nothing is scanned implicitly.
+- **Project ids are stable.** Each project has an id like `evidenceatlas-a5a52649`, derived from its canonical git root. Symlinks resolve to the same id, and two folders with the same name get different ids.
+- **Unregistered directories are kept apart.** A session in a directory that isn't enabled is never attributed to any project; the dashboard only shows a count of such sessions.
+- **History survives unregistering.** Unregistering a project keeps its event history, and the history reappears if the project is registered again.
+- **A damaged registry is never overwritten.** Installs refuse, and the collector keeps its last good project list.
+- **Flags add to the registry.** `--project PATH` (repeatable) and `--projects-root PATH` (every child folder with `backlog/` or `maintenance/backlog/`) are monitored in addition to the registered projects.
 - `workflowlive sim --cwd /home/rimo/projects/EvidenceAtlas --wo WO-B1` sends a simulated session.
 - `workflowlive scan --project PATH` prints what the backlog scanner sees.
 
@@ -30,6 +36,7 @@ cargo test
 ./target/release/wfl-hook uninstall-claude /home/rimo/projects/EvidenceAtlas  # removes only our entries
 ```
 
+- Installing also registers the project. Uninstalling unregisters it once neither Claude's nor Codex's hooks remain. Concurrent installs are serialized by a lock, and the registry is replaced atomically.
 - The installer keeps all existing settings and hooks and writes a `.wfl-backup` copy first. If the file isn't git-ignored, the installer adds it to the repo-local `.git/info/exclude`, so the project's `git status` stays clean and nothing committed changes.
 - `--enable-task-tools` sets `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` for the project. Claude Code 2.1.332 ships with its task tools **off**, even in interactive sessions, so without this flag Claude sessions show as unstructured. Uninstall removes the setting only if the installer added it.
 - It installs hooks for lifecycle and plan events only: `SessionStart`, `UserPromptSubmit`, `PostToolUse` (TaskCreate/TaskUpdate/TodoWrite), `TaskCreated`, `TaskCompleted`, `Notification`, `Stop` and `SessionEnd`.
@@ -106,4 +113,6 @@ A task label is the agent's own short title for a step. If a label itself is sen
 | WO-02 Dashboard + SSE | Done: verified in headless Chromium |
 | WO-03 Claude adapter | Real headless sessions verified, including SIGKILL reconciliation. Interactive terminal (tmux TUI) session verified in EvidenceAtlas with `--enable-task-tools`: 3 tasks tracked through working → waiting_user → ended. VS Code panel session verified (WO-P1). |
 | WO-04 Codex adapter | Investigation done. The convention is implemented and verified through the real hook. **Pending: a real Codex model run, blocked by the Codex usage limit until 2026-12-02.** |
-| WO-05 Multi-project + resilience | Multi-project scanning, recovery and bounded storage verified. Pending: run against all projects. |
+| WO-05 Multi-project + resilience | Multi-project scanning, recovery and bounded storage verified. Continued in `backlog/PROJECT-DASHBOARD`. |
+
+Current work is tracked in `backlog/PROJECT-DASHBOARD/README.md`.

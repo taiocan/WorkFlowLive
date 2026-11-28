@@ -1,7 +1,7 @@
 ---
 artifact_type: work_order
 id: WO-P8
-status: PENDING
+status: CLOSED
 actionable: true
 ---
 
@@ -28,3 +28,5 @@ A `/resume`d session continues where its dashboard history left off, or is shown
 Transcript parsing.
 
 ## Results
+
+2026-11-28. Closed as not required. WO-P1 showed that `/resume` keeps the `session_id`, and the manual association survived without any action. No code was needed.

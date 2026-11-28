@@ -22,7 +22,7 @@ use workflowlive::backlog::{self, Project, WoKey};
 use workflowlive::event::{valid_id, Event, Kind, Provider, TaskStatus, CONTRACT_VERSION};
 use workflowlive::state::{State, WoIndex};
 use workflowlive::store::Store;
-use workflowlive::{client, config, now_us, view};
+use workflowlive::{client, config, now_us, registry, view};
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_JS: &str = include_str!("../ui/app.js");
@@ -32,23 +32,34 @@ const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const SESSION_RETENTION_US: u64 = 7 * 24 * 3600 * 1_000_000;
 const RESCAN_EVERY: Duration = Duration::from_secs(10);
 
+/// What the collector monitors: the opt-in registry (WO-P3) plus any explicit `--project` /
+/// `--projects-root` flags. Nothing is scanned implicitly.
 #[derive(Default, Clone)]
 struct Sources {
     projects: Vec<PathBuf>,
     roots: Vec<PathBuf>,
+    /// Data dir whose `projects.json` is read on every scan, so registrations show up within one rescan.
+    registry: Option<PathBuf>,
 }
 
 impl Sources {
-    fn scan(&self) -> Vec<Project> {
-        let mut dirs = self.projects.clone();
+    /// `Err` only when the registry exists but can't be read: the caller keeps its last good list
+    /// rather than dropping every registered project.
+    fn scan(&self) -> Result<Vec<Project>, String> {
+        let mut dirs = Vec::new();
+        if let Some(d) = &self.registry {
+            dirs.extend(registry::load(d)?.projects.into_iter().map(|e| PathBuf::from(e.path)));
+        }
+        dirs.extend(self.projects.iter().cloned());
         for r in &self.roots {
             dirs.extend(backlog::discover_projects(r));
         }
         let mut seen = std::collections::HashSet::new();
-        dirs.into_iter()
+        Ok(dirs
+            .into_iter()
             .map(|d| backlog::scan_project(&d))
             .filter(|p| seen.insert(p.repo.clone()))
-            .collect()
+            .collect())
     }
 }
 
@@ -77,25 +88,28 @@ fn parse_args(args: &[String]) -> (Sources, Option<u16>) {
             _ => {}
         }
     }
-    if s.projects.is_empty() && s.roots.is_empty() {
-        let home = std::env::var("HOME").unwrap_or_default();
-        s.roots.push(PathBuf::from(home).join("projects"));
-    }
+    s.registry = Some(config::data_dir());
     (s, port)
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("serve");
-    let rest = if matches!(cmd, "serve" | "sim" | "scan") { &args[1..] } else { &args[..] };
+    let rest = if matches!(args.first().map(String::as_str), Some("serve" | "sim" | "scan")) { &args[1..] } else { &args[..] };
     match cmd {
         "sim" => sim(rest),
         "scan" => {
             let (src, _) = parse_args(rest);
-            println!("{}", serde_json::to_string_pretty(&src.scan()).unwrap());
+            match src.scan() {
+                Ok(p) => println!("{}", serde_json::to_string_pretty(&p).unwrap()),
+                Err(e) => {
+                    eprintln!("workflowlive: {e}");
+                    std::process::exit(1);
+                }
+            }
         }
         "-h" | "--help" | "help" => {
-            println!("workflowlive [serve] [--project PATH]... [--projects-root PATH] [--port N]\nworkflowlive sim --cwd PATH [--wo WO-ID] [--fast]\nworkflowlive scan [--project PATH]...")
+            println!("workflowlive [serve] [--project PATH]... [--projects-root PATH] [--port N]   (monitors registered projects plus these flags)\nworkflowlive sim --cwd PATH [--wo WO-ID] [--fast]\nworkflowlive scan [--project PATH]...")
         }
         _ => {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
@@ -124,7 +138,13 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
     let (mut state, rep) = Store::replay(&dir);
     state.prune(now_us(), SESSION_RETENTION_US);
     let store = Store::open(&dir, LOG_MAX_BYTES)?;
-    let projects = sources.scan();
+    let projects = sources.scan().unwrap_or_else(|e| {
+        eprintln!("workflowlive: {e} — monitoring only explicit --project/--projects-root flags until it is fixed");
+        Sources { registry: None, ..sources.clone() }.scan().unwrap_or_default()
+    });
+    if projects.is_empty() {
+        eprintln!("workflowlive: no projects enabled — run `wfl-hook install-claude <project-dir>` to enable one");
+    }
     eprintln!(
         "workflowlive: replayed {} events ({} unreadable lines skipped, checkpoint: {}); {} project(s), {} active initiative(s)",
         rep.applied,
@@ -152,15 +172,27 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
             let mut last = serde_json::to_string(&**app.projects.read().unwrap()).unwrap_or_default();
             let mut tick = tokio::time::interval(RESCAN_EVERY);
             let mut n: u64 = 0;
+            let mut registry_error: Option<String> = None;
             loop {
                 tick.tick().await;
                 n += 1;
-                let fresh = sources.scan();
-                let sig = serde_json::to_string(&fresh).unwrap_or_default();
-                if sig != last {
-                    last = sig;
-                    *app.projects.write().unwrap() = Arc::new(fresh);
-                    let _ = app.tx.send(());
+                match sources.scan() {
+                    Ok(fresh) => {
+                        registry_error = None;
+                        let sig = serde_json::to_string(&fresh).unwrap_or_default();
+                        if sig != last {
+                            last = sig;
+                            *app.projects.write().unwrap() = Arc::new(fresh);
+                            let _ = app.tx.send(());
+                        }
+                    }
+                    // A damaged registry never unregisters everything: keep the last good list.
+                    Err(e) => {
+                        if registry_error.as_deref() != Some(e.as_str()) {
+                            eprintln!("workflowlive: {e} — keeping the last good project list");
+                            registry_error = Some(e);
+                        }
+                    }
                 }
                 if n.is_multiple_of(360) {
                     app.state.lock().unwrap().prune(now_us(), SESSION_RETENTION_US);

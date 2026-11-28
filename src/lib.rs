@@ -8,6 +8,7 @@ pub mod event;
 pub mod normalize;
 pub mod procinfo;
 pub mod progress;
+pub mod registry;
 pub mod state;
 pub mod store;
 pub mod view;

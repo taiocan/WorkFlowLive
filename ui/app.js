@@ -93,7 +93,10 @@ function woRow(w) {
 function render() {
   root.replaceChildren();
   if (!view.projects.length) {
-    root.append(el('div', 'placeholder', 'No active initiatives found in the monitored backlogs.'));
+    root.append(el('div', 'placeholder', 'No active initiatives in the enabled projects. Enable a project with: wfl-hook install-claude <project-dir>'));
+  }
+  if (view.unregistered_sessions) {
+    root.append(el('div', 'empty', view.unregistered_sessions + ' recent session(s) ran in directories not enabled for WorkFlow Live — not shown.'));
   }
   for (const p of view.projects) {
     const sec = el('section');

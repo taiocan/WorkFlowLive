@@ -6,13 +6,16 @@
 //!   wfl-hook uninstall-claude <project-dir>
 //!   wfl-hook status-claude <project-dir>
 //!   wfl-hook install-codex|uninstall-codex|status-codex <project-dir>   (<dir>/.codex/hooks.json)
+//!
+//! Installing also registers the project (opt-in registry, WO-P3); uninstalling the last agent's
+//! hooks unregisters it. Event history is never deleted.
 
 use serde_json::{json, Map, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use workflowlive::event::Provider;
-use workflowlive::{client, config, normalize, now_us, procinfo};
+use workflowlive::{client, config, normalize, now_us, procinfo, registry};
 
 const MAX_STDIN: u64 = 2 * 1024 * 1024;
 const POST_TIMEOUT: Duration = Duration::from_millis(150);
@@ -30,10 +33,10 @@ fn main() {
                 Ok(format!("{m}\nnote: Claude Code 2.1.332 has no task tools by default (no plan → unstructured activity). Re-run with --enable-task-tools to turn on its native TaskCreate/TaskUpdate for this project."))
             }
         })),
-        Some("uninstall-claude") => admin(uninstall_claude(args.get(1))),
+        Some("uninstall-claude") => admin(uninstall_claude(args.get(1)).and_then(|m| unregister_if_unused(m, args.get(1)))),
         Some("status-claude") => admin(status_claude(args.get(1))),
         Some("install-codex") => admin(install(&CODEX, args.get(1))),
-        Some("uninstall-codex") => admin(uninstall(&CODEX, args.get(1))),
+        Some("uninstall-codex") => admin(uninstall(&CODEX, args.get(1)).and_then(|m| unregister_if_unused(m, args.get(1)))),
         Some("status-codex") => admin(status(&CODEX, args.get(1))),
         _ => {
             eprintln!("usage: wfl-hook claude|codex | install-|uninstall-|status-{{claude,codex}} <project-dir>");
@@ -171,6 +174,8 @@ fn strip_ours(hooks: &mut Map<String, Value>) -> usize {
 
 fn install(agent: &Agent, dir: Option<&String>) -> Result<String, String> {
     let path = settings_path(agent, dir)?;
+    // Refuse before touching any settings if the project can't be registered afterwards.
+    registry::load(&config::data_dir())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     let cmd = format!("{} {}", shell_quote(&exe.to_string_lossy()), agent.name);
@@ -193,12 +198,17 @@ fn install(agent: &Agent, dir: Option<&String>) -> Result<String, String> {
     }
     save(&path, &v)?;
     let excluded = exclude_locally(Path::new(dir.unwrap()), agent.file);
+    let reg = registry::register(&config::data_dir(), Path::new(dir.unwrap()), now_us())
+        .map_err(|e| format!("hooks installed in {}, but the project could not be registered: {e}", path.display()))?;
     Ok(format!(
-        "installed {} WorkFlow Live {} hooks in {}{}{}",
+        "installed {} WorkFlow Live {} hooks in {}{}\n{} project {} ({}){}",
         agent.events.len(),
         agent.name,
         path.display(),
         excluded.map(|e| format!("\n{e}")).unwrap_or_default(),
+        if reg.1 { "registered" } else { "already registered:" },
+        reg.0.id,
+        reg.0.path,
         agent.note
     ))
 }
@@ -255,15 +265,42 @@ fn uninstall(agent: &Agent, dir: Option<&String>) -> Result<String, String> {
     Ok(format!("removed {removed} WorkFlow Live hook entries from {}", path.display()))
 }
 
-fn status(agent: &Agent, dir: Option<&String>) -> Result<String, String> {
+fn our_hook_count(agent: &Agent, dir: Option<&String>) -> Result<usize, String> {
     let path = settings_path(agent, dir)?;
     let v = load(&path)?;
-    let n = v
-        .get("hooks")
+    Ok(v.get("hooks")
         .and_then(Value::as_object)
         .map(|h| h.values().filter_map(Value::as_array).flatten().filter(|e| is_ours(e)).count())
-        .unwrap_or(0);
-    Ok(format!("{n} WorkFlow Live hook entries in {}", path.display()))
+        .unwrap_or(0))
+}
+
+/// After an uninstall: unregister only when no agent's hooks remain (Codex may still report).
+fn unregister_if_unused(msg: String, dir: Option<&String>) -> Result<String, String> {
+    let remaining = our_hook_count(&CLAUDE, dir)? + our_hook_count(&CODEX, dir)?;
+    if remaining > 0 {
+        return Ok(format!("{msg}\nproject stays registered: the other agent's hooks are still installed"));
+    }
+    match registry::unregister(&config::data_dir(), Path::new(dir.unwrap()))? {
+        Some(e) => Ok(format!("{msg}\nunregistered project {} — its event history is kept and reappears if it is registered again", e.id)),
+        None => Ok(msg),
+    }
+}
+
+fn registration(dir: Option<&String>) -> String {
+    let path = registry::canonical_root(Path::new(dir.map(String::as_str).unwrap_or(".")));
+    match registry::load(&config::data_dir()) {
+        Ok(r) => match r.get(&path) {
+            Some(e) => format!("registered as {} ({})", e.id, e.path),
+            None => format!("not registered ({path}) — install hooks to enable it"),
+        },
+        Err(e) => format!("registry unreadable: {e}"),
+    }
+}
+
+fn status(agent: &Agent, dir: Option<&String>) -> Result<String, String> {
+    let path = settings_path(agent, dir)?;
+    let n = our_hook_count(agent, dir)?;
+    Ok(format!("{n} WorkFlow Live hook entries in {}\nproject {}", path.display(), registration(dir)))
 }
 
 /// Marker so uninstall only removes the env setting if we added it.

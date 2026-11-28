@@ -70,6 +70,7 @@ pub struct InitiativeView {
 
 #[derive(Serialize)]
 pub struct ProjectView {
+    pub id: String,
     pub name: String,
     pub repo: String,
     pub initiatives: Vec<InitiativeView>,
@@ -87,6 +88,9 @@ pub struct View {
     pub projects: Vec<ProjectView>,
     pub unassigned: Vec<SessionView>,
     pub assign_options: Vec<AssignOption>,
+    /// Recent sessions whose directory is not an enabled project. Counted only: they are never
+    /// attributed to, or shown in, any project.
+    pub unregistered_sessions: usize,
 }
 
 fn session_view(s: &Session, assoc: &Association, conflict: Option<String>, now: u64) -> SessionView {
@@ -137,7 +141,16 @@ pub fn build(projects: &[Project], state: &State, now_us: u64) -> View {
     let idx = Backlog(projects);
     let mut by_wo: std::collections::HashMap<String, Vec<(u64, SessionView)>> = Default::default();
     let mut unassigned = Vec::new();
+    let mut unregistered_sessions = 0;
+    let monitored: std::collections::HashSet<&str> = projects.iter().map(|p| p.repo.as_str()).collect();
     for s in state.sessions.values() {
+        // Isolation: a session belongs to the project its own directory resolves to, or to none.
+        if !s.repo.as_deref().is_some_and(|r| monitored.contains(r)) {
+            if now_us.saturating_sub(s.last_ts) <= UNASSIGNED_WINDOW_US {
+                unregistered_sessions += 1;
+            }
+            continue;
+        }
         let (assoc, conflict) = associate(s, &idx);
         let sv = session_view(s, &assoc, conflict, now_us);
         match &assoc {
@@ -155,6 +168,7 @@ pub fn build(projects: &[Project], state: &State, now_us: u64) -> View {
     let projects_v = projects
         .iter()
         .map(|p| ProjectView {
+            id: p.id.clone(),
             name: p.name.clone(),
             repo: p.repo.clone(),
             initiatives: p
@@ -191,5 +205,78 @@ pub fn build(projects: &[Project], state: &State, now_us: u64) -> View {
         })
         .filter(|p| !p.initiatives.is_empty())
         .collect();
-    View { now_us, projects: projects_v, unassigned, assign_options }
+    View { now_us, projects: projects_v, unassigned, assign_options, unregistered_sessions }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backlog::{Initiative, WorkOrder};
+    use crate::event::{Event, Kind, Provider, CONTRACT_VERSION};
+
+    fn project(repo: &str, wo: &str) -> Project {
+        Project {
+            id: crate::registry::project_id(repo),
+            repo: repo.into(),
+            name: repo.rsplit('/').next().unwrap().into(),
+            backlog_dir: None,
+            initiatives: vec![Initiative {
+                id: "INIT".into(),
+                dir: String::new(),
+                active: true,
+                work_orders: vec![WorkOrder {
+                    id: wo.into(),
+                    title: "T".into(),
+                    file: String::new(),
+                    status_text: Some("PENDING".into()),
+                    status: Some("PENDING".into()),
+                    status_source: "readme",
+                    terminal: false,
+                    discrepancy: None,
+                }],
+            }],
+        }
+    }
+    fn start(st: &mut State, sid: &str, cwd: &str, wo_env: Option<&str>) {
+        st.apply(&Event {
+            v: CONTRACT_VERSION,
+            event_id: format!("e-{sid}"),
+            ts_us: 1_000,
+            provider: Provider::Claude,
+            session_id: sid.into(),
+            cwd: Some(cwd.into()),
+            wo_env: wo_env.map(Into::into),
+            agent_pid: None,
+            agent_start: None,
+            kind: Kind::SessionStart,
+        });
+    }
+
+    #[test]
+    fn unregistered_sessions_are_counted_never_attributed() {
+        // Paths that don't exist resolve to themselves (no .git above them).
+        let (a, b) = ("/nonexistent-wfl/a", "/nonexistent-wfl/b");
+        let mut st = State::default();
+        start(&mut st, "s-a", a, Some("WO-1"));
+        start(&mut st, "s-b", b, Some("WO-1")); // same WO id, other (unregistered) project
+        start(&mut st, "s-b2", b, None);
+        let v = build(&[project(a, "WO-1")], &st, 2_000);
+        let shown: Vec<&str> = v.projects[0].initiatives[0].work_orders[0].sessions.iter().map(|s| s.session_short.as_str()).collect();
+        assert_eq!(shown, ["s-a"], "the unregistered project's WO-1 session is not routed into project a");
+        assert!(v.unassigned.is_empty());
+        assert_eq!(v.unregistered_sessions, 2);
+        assert!(!serde_json::to_string(&v).unwrap().contains("s-b"), "nothing about it is exposed");
+    }
+
+    #[test]
+    fn unregistering_keeps_history_and_reregistering_restores_it() {
+        let a = "/nonexistent-wfl/a";
+        let mut st = State::default();
+        start(&mut st, "s-a", a, Some("WO-1"));
+        assert_eq!(build(&[], &st, 2_000).unregistered_sessions, 1, "unregistered: hidden, state untouched");
+        assert!(st.sessions.contains_key("claude:s-a"));
+        let v = build(&[project(a, "WO-1")], &st, 2_000);
+        assert_eq!(v.projects[0].initiatives[0].work_orders[0].sessions.len(), 1, "back after re-registration");
+        assert_eq!(v.projects[0].id, crate::registry::project_id(a));
+    }
 }
