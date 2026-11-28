@@ -4,20 +4,34 @@ A local dashboard that passively shows agents (Claude Code, Codex) working throu
 
 See `charter.md` for the concept and `docs/WO-00-spike-findings.md` for what the installed agent versions actually emit.
 
-## Build
+## Install
 
 ```sh
-cargo build --release      # target/release/workflowlive (~1 MB), target/release/wfl-hook (~0.4 MB)
+./install.sh     # cargo build --release, copy workflowlive / wfl-hook / wfl to ~/.local/bin (WFL_BIN_DIR overrides),
+                 # then `wfl-hook relink`: re-point every registered project's hooks at the installed wfl-hook
 cargo test
 ```
 
-## Run
+Re-run `./install.sh` after pulling changes. A running collector keeps its old binary until it restarts.
+
+## Use
 
 ```sh
-./target/release/wfl-hook install-claude /home/rimo/projects/EvidenceAtlas --enable-task-tools   # enables the project
-./target/release/workflowlive      # optional: sessions in enabled projects start it automatically
-# open http://127.0.0.1:8765 — lists enabled projects; each has its own page at /p/<project_id>
+wfl-hook install-claude /home/rimo/projects/EvidenceAtlas --enable-task-tools   # enable a project once
 ```
+
+Then, in VS Code: open the project, start or `/resume` a Claude session, and type:
+
+```
+! workflowlive open
+```
+
+- **What `open` does.** It prints the project's link, e.g. `http://127.0.0.1:8765/p/evidenceatlas-a5a52649`. Collection doesn't depend on running it.
+  - It works from any subdirectory. Bare `workflowlive` inside an enabled project does the same.
+  - It checks that a *WorkFlow Live* collector answers, starts one detached if none runs, and waits for the project page to exist.
+  - It never opens a browser.
+- **Failures exit 1 and change nothing.** This covers an unregistered directory (with instructions to enable it) and a port held by another program.
+- **Other pages.** http://127.0.0.1:8765 lists the enabled projects. `workflowlive serve` runs a collector in the foreground; outside enabled projects, bare `workflowlive` does the same.
 
 - **Auto-start.** When a session starts in an enabled project, the hook writes its `SessionStart` to the spool first.
   - It then checks whether a collector answers on the port, using a 20 ms TCP probe.
@@ -45,9 +59,9 @@ cargo test
 ## Connect Claude Code (project-level)
 
 ```sh
-./target/release/wfl-hook install-claude /home/rimo/projects/EvidenceAtlas --enable-task-tools    # writes .claude/settings.local.json
-./target/release/wfl-hook status-claude /home/rimo/projects/EvidenceAtlas
-./target/release/wfl-hook uninstall-claude /home/rimo/projects/EvidenceAtlas  # removes only our entries
+wfl-hook install-claude /home/rimo/projects/EvidenceAtlas --enable-task-tools    # writes .claude/settings.local.json
+wfl-hook status-claude /home/rimo/projects/EvidenceAtlas
+wfl-hook uninstall-claude /home/rimo/projects/EvidenceAtlas  # removes only our entries
 ```
 
 - Installing also registers the project. Uninstalling unregisters it once neither Claude's nor Codex's hooks remain. Concurrent installs are serialized by a lock, and the registry is replaced atomically.
@@ -59,7 +73,7 @@ cargo test
 ## Connect Codex (project-level)
 
 ```sh
-./target/release/wfl-hook install-codex /home/rimo/projects/EvidenceAtlas     # writes .codex/hooks.json
+wfl-hook install-codex /home/rimo/projects/EvidenceAtlas     # writes .codex/hooks.json
 ```
 
 - Codex runs project hooks only after you review them once. Start `codex` in the project and choose "Trust all and continue".

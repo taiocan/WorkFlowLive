@@ -7,6 +7,9 @@
 //!   wfl-hook status-claude <project-dir>
 //!   wfl-hook install-codex|uninstall-codex|status-codex <project-dir>   (<dir>/.codex/hooks.json)
 //!
+//!   wfl-hook relink        (after moving/installing the binaries: point every registered
+//!                           project's existing hooks at this wfl-hook)
+//!
 //! Installing also registers the project (opt-in registry, WO-P3); uninstalling the last agent's
 //! hooks unregisters it. Event history is never deleted.
 
@@ -38,6 +41,7 @@ fn main() {
         Some("install-codex") => admin(install(&CODEX, args.get(1))),
         Some("uninstall-codex") => admin(uninstall(&CODEX, args.get(1)).and_then(|m| unregister_if_unused(m, args.get(1)))),
         Some("status-codex") => admin(status(&CODEX, args.get(1))),
+        Some("relink") => admin(relink()),
         _ => {
             eprintln!("usage: wfl-hook claude|codex | install-|uninstall-|status-{{claude,codex}} <project-dir>");
         }
@@ -122,6 +126,31 @@ fn autostart(dir: &Path) {
     if let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("workflowlive"))) {
         launch::start_detached(&exe, dir);
     }
+}
+
+/// Re-point the hooks of every registered project at this executable, for each agent whose
+/// hooks are installed there. Settings other than our hook entries are kept, as on install.
+fn relink() -> Result<String, String> {
+    let reg = registry::load(&config::data_dir())?;
+    let mut out = Vec::new();
+    for e in &reg.projects {
+        let dir = e.path.clone();
+        if !Path::new(&dir).is_dir() {
+            out.push(format!("{}: skipped, {dir} no longer exists", e.id));
+            continue;
+        }
+        let d = Some(&dir);
+        for agent in [&CLAUDE, &CODEX] {
+            if our_hook_count(agent, d)? > 0 {
+                install(agent, d)?;
+                out.push(format!("{}: {} hooks now run {}", e.id, agent.name, std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()));
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("no registered project has WorkFlow Live hooks".into());
+    }
+    Ok(out.join("\n"))
 }
 
 fn admin(r: Result<String, String>) {

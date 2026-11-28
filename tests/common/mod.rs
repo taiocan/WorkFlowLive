@@ -84,3 +84,26 @@ pub fn start_on(data: &Path, port: u16) -> Server {
     Server { child, port, token }
 }
 
+
+/// Collector processes serving `data` (found via /proc: our binary name + this data dir).
+pub fn collectors(data: &Path) -> Vec<u32> {
+    let needle = format!("WFL_DATA_DIR={}", data.display());
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        if comm.trim() != "workflowlive" {
+            continue;
+        }
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        if stat.rsplit(')').next().is_some_and(|r| r.trim_start().starts_with('Z')) {
+            continue; // exited, not yet reaped
+        }
+        let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        if env.split(|b| *b == 0).any(|kv| kv == needle.as_bytes()) {
+            out.push(pid);
+        }
+    }
+    out
+}
+

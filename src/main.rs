@@ -107,10 +107,13 @@ fn parse_args(args: &[String]) -> (Sources, Option<u16>) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmd = args.first().map(String::as_str).unwrap_or("serve");
-    let rest = if matches!(args.first().map(String::as_str), Some("serve" | "sim" | "scan")) { &args[1..] } else { &args[..] };
+    // Bare `workflowlive` inside an enabled project opens its dashboard; elsewhere it serves.
+    let default = if args.is_empty() && cwd_project().is_some() { "open" } else { "serve" };
+    let cmd = args.first().map(String::as_str).unwrap_or(default);
+    let rest = if matches!(args.first().map(String::as_str), Some("serve" | "sim" | "scan" | "open")) { &args[1..] } else { &args[..] };
     match cmd {
         "sim" => sim(rest),
+        "open" => std::process::exit(open(rest)),
         "scan" => {
             let (src, _) = parse_args(rest);
             match src.scan() {
@@ -122,7 +125,7 @@ fn main() {
             }
         }
         "-h" | "--help" | "help" => {
-            println!("workflowlive [serve] [--project PATH]... [--projects-root PATH] [--port N]   (monitors registered projects plus these flags)\nworkflowlive sim --cwd PATH [--wo WO-ID] [--fast]\nworkflowlive scan [--project PATH]...")
+            println!("workflowlive open [DIR]   print the dashboard link for the enabled project at DIR (default: here), starting the collector if needed\nworkflowlive [serve] [--project PATH]... [--projects-root PATH] [--port N]   (monitors registered projects plus these flags)\n  (bare `workflowlive` = open inside an enabled project, serve elsewhere)\nworkflowlive sim --cwd PATH [--wo WO-ID] [--fast]\nworkflowlive scan [--project PATH]...")
         }
         _ => {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
@@ -132,6 +135,89 @@ fn main() {
             }
         }
     }
+}
+
+/// The registry entry for the current directory's project, if it is enabled.
+fn cwd_project() -> Option<registry::Entry> {
+    let cwd = std::env::current_dir().ok()?;
+    registry::load(&config::data_dir()).ok()?.get(&registry::canonical_root(&cwd)).cloned()
+}
+
+/// `workflowlive open [DIR]` (WO-P7): resolve the enabled project, make sure a WorkFlow Live
+/// collector serves it, print its link. Never opens a browser. Returns the exit code.
+fn open(args: &[String]) -> i32 {
+    use workflowlive::launch::{self, Probe};
+    let dir = config::data_dir();
+    let port = config::port();
+    let target = match args.first() {
+        Some(d) => PathBuf::from(d),
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    let root = registry::canonical_root(&target);
+    let reg = match registry::load(&dir) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("workflowlive: {e}");
+            return 1;
+        }
+    };
+    let Some(entry) = reg.get(&root).cloned() else {
+        eprintln!("workflowlive: {root} is not enabled for WorkFlow Live.\nEnable it with:  wfl-hook install-claude {root} --enable-task-tools");
+        return 1;
+    };
+    let wait = |what: &str, secs: u64, ok: &dyn Fn() -> bool| -> bool {
+        let t0 = std::time::Instant::now();
+        let mut said = false;
+        while !ok() {
+            if t0.elapsed() > Duration::from_secs(secs) {
+                return false;
+            }
+            if !said && t0.elapsed() > Duration::from_millis(700) {
+                eprintln!("workflowlive: {what}…");
+                said = true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    };
+    match launch::probe(port, Duration::from_millis(300)) {
+        Probe::Ours => {}
+        Probe::Other => {
+            eprintln!("workflowlive: port {port} is used by another program, not WorkFlow Live. Stop it or set WFL_PORT.");
+            return 1;
+        }
+        Probe::Nothing => {
+            if let Ok(exe) = std::env::current_exe() {
+                launch::start_detached(&exe, &dir); // throttled; a concurrent start is just awaited
+            }
+            if !wait("starting the collector", 5, &|| launch::probe(port, Duration::from_millis(300)) == Probe::Ours) {
+                eprintln!("workflowlive: the collector did not start. Run `workflowlive serve` to see why.");
+                return 1;
+            }
+        }
+    }
+    // A just-registered project appears after the collector's next rescan (≤10 s).
+    let page = format!("/p/{}", entry.id);
+    let has_page = || page_status(port, &format!("{page}/state")) == Some(200);
+    if !wait("waiting for the collector to load this project", 15, &has_page) {
+        eprintln!("workflowlive: the collector does not list {} yet.", entry.id);
+        return 1;
+    }
+    let name = std::path::Path::new(&entry.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    println!("WorkFlow Live — {name}\nhttp://127.0.0.1:{port}{page}");
+    0
+}
+
+/// HTTP status of a GET to the local collector.
+fn page_status(port: u16, path: &str) -> Option<u16> {
+    use std::io::{Read, Write};
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).ok()?;
+    s.set_read_timeout(Some(Duration::from_millis(1000))).ok()?;
+    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").ok()?;
+    let mut buf = [0u8; 32];
+    let n = s.read(&mut buf).ok()?;
+    std::str::from_utf8(&buf[..n]).ok()?.split_whitespace().nth(1)?.parse().ok()
 }
 
 async fn serve(args: &[String]) -> std::io::Result<()> {
