@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use workflowlive::event::{Kind, Provider};
-use workflowlive::{client, config, normalize, now_us, procinfo, registry, spool};
+use workflowlive::{client, config, launch, normalize, now_us, procinfo, registry, spool};
 
 const MAX_STDIN: u64 = 2 * 1024 * 1024;
 const POST_TIMEOUT: Duration = Duration::from_millis(150);
@@ -106,60 +106,22 @@ fn is_registered(dir: &Path, cwd: &str) -> bool {
     registry::load(dir).is_ok_and(|r| r.get(&root).is_some())
 }
 
-/// Does anything accept connections on the collector port? Never touches the collector's lock,
-/// so probing can't make a starting collector think another one is running.
+/// Is a WorkFlow Live collector (not just anything) answering on the port?
 fn collector_up(port: u16) -> bool {
-    std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), PROBE_TIMEOUT).is_ok()
+    launch::probe(port, PROBE_TIMEOUT) == launch::Probe::Ours
 }
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(20);
-/// At most one start attempt per this interval (across all hooks), so a collector that can't
-/// start (e.g. its port is taken) is not respawned on every event.
-const AUTOSTART_BACKOFF: Duration = Duration::from_secs(2);
 
-/// Start `workflowlive serve` detached: own session (no terminal, no signals from the agent's
-/// process group), no stdio, never waited for. If several start at once, the collector's
-/// single-instance lock keeps exactly one and the others exit.
+/// Start the sibling `workflowlive serve` detached, throttled across all hook processes
+/// (`launch::claim_start`). `WFL_AUTOSTART=0` turns this off.
 fn autostart(dir: &Path) {
-    // Opt-out: WFL_AUTOSTART=0 keeps the hook from ever starting a collector.
     if std::env::var("WFL_AUTOSTART").is_ok_and(|v| v == "0") {
         return;
     }
-    let stamp = dir.join("autostart.stamp");
-    let recent = std::fs::metadata(&stamp)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < AUTOSTART_BACKOFF);
-    if recent {
-        return;
+    if let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("workflowlive"))) {
+        launch::start_detached(&exe, dir);
     }
-    let _ = std::fs::write(&stamp, b"");
-    let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("workflowlive"))) else { return };
-    if !exe.is_file() {
-        return;
-    }
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("serve")
-        .current_dir(if dir.is_dir() { dir } else { Path::new("/") })
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        extern "C" {
-            fn setsid() -> i32;
-        }
-        // SAFETY: setsid is async-signal-safe and touches no Rust state.
-        unsafe {
-            cmd.pre_exec(|| {
-                setsid();
-                Ok(())
-            });
-        }
-    }
-    let _ = cmd.spawn(); // not waited for: it is reparented to init when this hook exits
 }
 
 fn admin(r: Result<String, String>) {

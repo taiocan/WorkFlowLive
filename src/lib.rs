@@ -5,6 +5,7 @@ pub mod backlog;
 pub mod client;
 pub mod config;
 pub mod event;
+pub mod launch;
 pub mod normalize;
 pub mod procinfo;
 pub mod progress;

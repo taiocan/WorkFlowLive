@@ -223,3 +223,53 @@ fn collector_outlives_the_process_group_that_started_it() {
     assert_ne!(fields[3], pgid.to_string(), "collector is in its own session, not the editor's group");
     wait_until("session shown", 10, || all_sessions(&state(&env)).len() == 1);
 }
+
+#[test]
+fn a_foreign_service_on_the_port_is_not_mistaken_for_the_collector() {
+    use std::io::Read;
+    let mut env = setup("foreign", true);
+    // Something else holds the port and answers every request with 200 "hello".
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    env.port = l.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen2 = seen.clone();
+    l.set_nonblocking(false).unwrap();
+    std::thread::spawn(move || {
+        for c in l.incoming().flatten() {
+            let mut c = c;
+            let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut b = vec![0u8; 4096];
+            let n = c.read(&mut b).unwrap_or(0);
+            seen2.lock().unwrap().push(String::from_utf8_lossy(&b[..n]).to_string());
+            let _ = std::io::Write::write_all(&mut c, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        }
+    });
+    hook(&env, &start_ev(&env, "foreign1"));
+    std::thread::sleep(Duration::from_millis(500));
+    let reqs = seen.lock().unwrap().clone();
+    assert!(reqs.iter().all(|r| r.starts_with("GET /health")), "only the identity probe reached it: {reqs:?}");
+    assert!(reqs.iter().all(|r| !r.contains("Bearer")), "the token never went to the foreign service");
+    assert_eq!(workflowlive::launch::start_attempts(&env.data), 1, "a start was attempted (it cannot bind)");
+    assert!(collectors(&env.data).is_empty(), "the started collector could not bind and exited");
+    let spool = std::fs::read_to_string(env.data.join("spool.jsonl")).unwrap();
+    assert!(spool.contains("foreign1"), "the event is kept for a real collector");
+}
+
+#[test]
+fn start_throttle_holds_across_concurrent_hook_processes() {
+    let env = setup("throttle", true);
+    // 20 hook processes at once, all failing to deliver (no collector): one start attempt.
+    std::thread::scope(|s| {
+        for n in 0..20 {
+            let env = &env;
+            s.spawn(move || hook(env, &task_ev(env, "thr", n)));
+        }
+    });
+    wait_until("collector up", 10, || up(env.port));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(workflowlive::launch::start_attempts(&env.data), 1, "one attempt across 20 concurrent hooks");
+    assert_eq!(collectors(&env.data).len(), 1);
+    wait_until("all 20 tasks shown", 15, || {
+        all_sessions(&state(&env)).iter().any(|s| s["blocks"].as_array().is_some_and(|b| b.len() == 20))
+    });
+}

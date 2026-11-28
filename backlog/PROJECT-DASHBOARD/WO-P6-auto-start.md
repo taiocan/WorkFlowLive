@@ -62,3 +62,16 @@ Auto-opening a browser. Stopping the collector automatically.
 | — | Collector outlives VS Code | Stand-in "editor" process group runs the hook, then receives SIGHUP and SIGKILL as a group. The collector keeps serving, in its own session, and shows the session | PASS |
 
 - **Pilot.** The EvidenceAtlas hooks use the rebuilt `target/release/wfl-hook`. From now on, a session started while no collector is running starts one.
+
+**Review safeguards (2026-11-28).** Both now live in `src/launch.rs`, which the hook and the upcoming `workflowlive open` share.
+
+1. **Collector identity.**
+   - The probe is now `GET /health`, and the collector must answer `200 workflowlive-collector v1`. Something else listening on the port counts as `Other`, not as the collector.
+   - In that case the hook keeps the event spooled and never POSTs, so the token is never sent to a foreign service. A start attempt can't bind and exits.
+   - Test `a_foreign_service_on_the_port_is_not_mistaken_for_the_collector`: the foreign listener received only `GET /health` and no `Bearer`; 1 start attempt; no collector left running; the event is in the spool. PASS.
+2. **Throttling across processes.**
+   - The old check-then-write on a timestamp let concurrent hooks each decide to start.
+   - `claim_start` now takes a **non-blocking** lock on `autostart.lock`. While holding it, it checks the 2 s window and increments a persistent attempt counter in `autostart.stamp`. Losers return immediately and never wait.
+   - Unit test: exactly 1 of 32 concurrent claims wins. Process test `start_throttle_holds_across_concurrent_hook_processes`: 20 concurrent failing hook processes give **1** start attempt, 1 collector, and all 20 events shown. PASS.
+
+Not changed: other events still POST without an identity check, which keeps the normal path to a single round trip. A foreign service squatting on the port could therefore receive those events and the local token. This exposure predates P6. Closing it would need a probe before every POST; that was left as is and is noted here.

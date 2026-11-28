@@ -237,6 +237,7 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
         .route("/", get(index))
         .route("/app.js", get(|| async { asset(APP_JS, "text/javascript; charset=utf-8") }))
         .route("/app.css", get(|| async { asset(APP_CSS, "text/css; charset=utf-8") }))
+        .route("/health", get(|| async { asset(workflowlive::launch::HEALTH_BODY, "text/plain; charset=utf-8") }))
         .route("/projects", get(get_overview))
         .route("/stream", get(overview_stream))
         .route("/p/{id}", get(project_page))
