@@ -35,6 +35,8 @@ p.add_argument("--idle-min", type=float, default=20)
 p.add_argument("--kill-every-min", type=float, default=45, help="mean minutes between collector kills")
 p.add_argument("--sample-s", type=float, default=60)
 p.add_argument("--isolation-every-min", type=float, default=10)
+p.add_argument("--verify-s", type=float, default=120, help="how long one session's verification may retry")
+p.add_argument("--tail-s", type=float, default=130, help="wait after the load for the last verifications")
 a = p.parse_args()
 
 OUT = Path(a.out)
@@ -47,7 +49,7 @@ T0 = time.time()
 END = T0 + a.hours * 3600
 lock = threading.Lock()
 stats = {"sessions_started": 0, "sessions_verified": 0, "sessions_mismatch": 0, "hook_calls": 0,
-         "hook_failures": 0, "kills": 0, "restarts_seen": 0, "isolation_checks": 0, "isolation_failures": 0}
+         "hook_failures": 0, "kills": 0, "restarts_seen": 0, "isolation_checks": 0, "isolation_failures": 0, "worker_errors": 0}
 hook_ms = []  # (t, ms)
 
 
@@ -140,7 +142,16 @@ def hook(payload, wo=None):
             stats["hook_failures"] += 1
 
 
-def run_session(n, proj, pid, repo, wos):
+def run_session(n, pid, repo, wos):
+    try:
+        _run_session(n, pid, repo, wos)
+    except Exception as e:  # a harness bug must never look like a quiet, healthy run
+        with lock:
+            stats["worker_errors"] += 1
+        log(f"WORKER ERROR session {n}: {e!r}")
+
+
+def _run_session(n, pid, repo, wos):
     sid = f"{n:08x}-soak-{random.getrandbits(32):08x}"
     wo = None
     if wos and random.random() < 0.5:
@@ -203,7 +214,7 @@ def find_session(exp):
 
 
 def verify(exp):
-    deadline = time.time() + 120  # covers a collector kill + restart + spool drain
+    deadline = time.time() + a.verify_s  # covers a collector kill + restart + spool drain
     why = "not found"
     while time.time() < deadline:
         time.sleep(3)
@@ -379,9 +390,16 @@ def main():
         t.start()
     sample_loop(projects)
     threads[0].join(timeout=120)
-    time.sleep(130)  # let the last verifications finish
-    sample_once = json.loads((OUT / "summary.json").read_text())
-    log(f"soak end: {json.dumps(sample_once['stats'])} lost={sample_once['lost_events']}")
+    time.sleep(a.tail_s)  # let the last verifications finish
+    with lock:
+        st = dict(stats)
+    lost = json.loads((OUT / "summary.json").read_text())["lost_events"]
+    unverified = st["sessions_started"] - st["sessions_verified"] - st["sessions_mismatch"] - st["worker_errors"]
+    failed = (st["worker_errors"] or st["hook_failures"] or st["sessions_mismatch"] or st["isolation_failures"] or lost
+              or st["hook_calls"] == 0 or st["sessions_verified"] == 0 or unverified)
+    verdict = "FAILED" if failed else "PASSED"
+    log(f"soak end: {verdict} {json.dumps(st)} lost={lost} unverified={unverified}")
+    (OUT / "RESULT").write_text(f"{verdict}\n{json.dumps(st)}\nlost={lost} unverified={unverified}\n")
     for pid in collectors()[0]:
         os.kill(pid, signal.SIGTERM)
 
