@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use workflowlive::event::Provider;
+use workflowlive::event::{Kind, Provider};
 use workflowlive::{client, config, normalize, now_us, procinfo, registry, spool};
 
 const MAX_STDIN: u64 = 2 * 1024 * 1024;
@@ -61,17 +61,105 @@ fn observe(provider: Provider) {
             event.agent_start = Some(start);
         }
         let Ok(body) = serde_json::to_vec(&event) else { return };
-        // No token yet means no collector has ever run: keep the event for when one does.
-        let code = config::read_token().and_then(|t| client::post_json(config::port(), "/events", &t, &body, POST_TIMEOUT));
         let dir = config::data_dir();
+        let port = config::port();
+        let registered = || event.cwd.as_deref().is_some_and(|c| is_registered(&dir, c));
+        let post = || config::read_token().and_then(|t| client::post_json(port, "/events", &t, &body, POST_TIMEOUT));
+
+        // WO-P6: a session starting in an enabled project brings the collector up. The event is
+        // made durable first, so whether or not the collector is up yet, it is never lost.
+        if matches!(event.kind, Kind::SessionStart) && registered() {
+            if spool::spool_event(&dir, &event, spool::max_bytes(), now_us()).is_err() {
+                let _ = post(); // couldn't spool: at least try to deliver directly
+                return;
+            }
+            if collector_up(port) {
+                let _ = post(); // immediate display; the spooled copy is deduplicated on drain
+            } else {
+                autostart(&dir);
+            }
+            return;
+        }
+
+        // No token yet means no collector has ever run: keep the event for when one does.
+        let code = post();
         let _ = match code {
             Some(200..=299) => Ok(()),
             // Refused as invalid: retrying can't help, but the loss is counted and shown.
             Some(400..=499) => spool::record_rejected(&dir, &event, now_us()),
-            // Unreachable, timed out or failing: keep it (durably) for the next drain.
-            _ => spool::spool_event(&dir, &event, spool::max_bytes(), now_us()),
+            // Unreachable, timed out or failing: keep it (durably) for the next drain, and
+            // bring a collector back if this project is enabled (e.g. it crashed mid-session).
+            _ => {
+                let r = spool::spool_event(&dir, &event, spool::max_bytes(), now_us());
+                if code.is_none() && registered() {
+                    autostart(&dir);
+                }
+                r
+            }
         };
     });
+}
+
+/// Is `cwd` inside a project enabled in the registry? (Resolved like the collector does.)
+fn is_registered(dir: &Path, cwd: &str) -> bool {
+    let root = workflowlive::state::repo_root(cwd);
+    registry::load(dir).is_ok_and(|r| r.get(&root).is_some())
+}
+
+/// Does anything accept connections on the collector port? Never touches the collector's lock,
+/// so probing can't make a starting collector think another one is running.
+fn collector_up(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), PROBE_TIMEOUT).is_ok()
+}
+
+const PROBE_TIMEOUT: Duration = Duration::from_millis(20);
+/// At most one start attempt per this interval (across all hooks), so a collector that can't
+/// start (e.g. its port is taken) is not respawned on every event.
+const AUTOSTART_BACKOFF: Duration = Duration::from_secs(2);
+
+/// Start `workflowlive serve` detached: own session (no terminal, no signals from the agent's
+/// process group), no stdio, never waited for. If several start at once, the collector's
+/// single-instance lock keeps exactly one and the others exit.
+fn autostart(dir: &Path) {
+    // Opt-out: WFL_AUTOSTART=0 keeps the hook from ever starting a collector.
+    if std::env::var("WFL_AUTOSTART").is_ok_and(|v| v == "0") {
+        return;
+    }
+    let stamp = dir.join("autostart.stamp");
+    let recent = std::fs::metadata(&stamp)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < AUTOSTART_BACKOFF);
+    if recent {
+        return;
+    }
+    let _ = std::fs::write(&stamp, b"");
+    let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("workflowlive"))) else { return };
+    if !exe.is_file() {
+        return;
+    }
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("serve")
+        .current_dir(if dir.is_dir() { dir } else { Path::new("/") })
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn setsid() -> i32;
+        }
+        // SAFETY: setsid is async-signal-safe and touches no Rust state.
+        unsafe {
+            cmd.pre_exec(|| {
+                setsid();
+                Ok(())
+            });
+        }
+    }
+    let _ = cmd.spawn(); // not waited for: it is reparented to init when this hook exits
 }
 
 fn admin(r: Result<String, String>) {

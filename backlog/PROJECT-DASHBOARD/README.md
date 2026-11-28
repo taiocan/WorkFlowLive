@@ -32,7 +32,7 @@ P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10. 
 | [WO-P3](WO-P3-project-registry.md) | PRODUCT | Opt-in project registry with stable project IDs | — | DONE |
 | [WO-P4](WO-P4-isolated-project-dashboard.md) | PRODUCT | Server-side isolated per-project dashboard | P3 | DONE |
 | [WO-P5](WO-P5-durable-spool.md) | PRODUCT | Durable spool with explicit, measured loss | — | DONE |
-| [WO-P6](WO-P6-auto-start.md) | PRODUCT | Auto-start collector on SessionStart | P3, P5 | PENDING |
+| [WO-P6](WO-P6-auto-start.md) | PRODUCT | Auto-start collector on SessionStart | P3, P5 | DONE |
 | [WO-P7](WO-P7-open-command.md) | PRODUCT | `workflowlive open` + install on PATH | P4, P6 | PENDING |
 | [WO-P8](WO-P8-resume-continuity.md) | PRODUCT | Resume continuity (only if P1 finds a defect) | P1 | CLOSED (not required) |
 | [WO-P9](WO-P9-multi-project-soak.md) | OPS | Multi-project soak | P1–P8 | PENDING |

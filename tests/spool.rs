@@ -17,6 +17,8 @@ fn hook(data: &Path, port: u16, payload: &Value, extra_env: &[(&str, &str)]) {
         .env("WFL_DATA_DIR", data)
         .env("WFL_PORT", port.to_string())
         .env_remove("WFL_WORK_ORDER")
+        // These tests control when a collector runs; auto-start (WO-P6) is tested separately.
+        .env("WFL_AUTOSTART", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -189,7 +191,8 @@ fn rejected_events_are_counted_not_spooled() {
     let srv = start(&data);
     // A wrong token makes the collector refuse the event (401): counted as rejected, not retried.
     std::fs::write(data.join("token"), "x".repeat(48)).unwrap();
-    hook(&data, srv.port, &json!({"session_id":"rejected1","cwd":p.to_string_lossy(),"hook_event_name":"SessionStart"}), &[]);
+    // (Not a SessionStart: in an enabled project that one is spooled before posting — WO-P6.)
+    hook(&data, srv.port, &json!({"session_id":"rejected1","cwd":p.to_string_lossy(),"hook_event_name":"Stop"}), &[]);
     assert!(spool_lines(&data).is_empty());
     assert_eq!(workflowlive::spool::load_stats(&data).project(&id).rejected, 1);
     let v = wait_state(srv.port, &id, |v| v["projects"][0]["lost"]["rejected"] == 1);

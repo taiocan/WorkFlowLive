@@ -15,9 +15,19 @@ cargo test
 
 ```sh
 ./target/release/wfl-hook install-claude /home/rimo/projects/EvidenceAtlas --enable-task-tools   # enables the project
-./target/release/workflowlive
+./target/release/workflowlive      # optional: sessions in enabled projects start it automatically
 # open http://127.0.0.1:8765 — lists enabled projects; each has its own page at /p/<project_id>
 ```
+
+- **Auto-start.** When a session starts in an enabled project, the hook writes its `SessionStart` to the spool first.
+  - It then checks whether a collector answers on the port, using a 20 ms TCP probe.
+  - If none does, it starts `workflowlive serve` fully detached (own session, no terminal, no output) and returns without waiting.
+  - If a delivery fails mid-session, for example because the collector crashed, the hook starts it again the same way. Start attempts are limited to one every 2 s.
+  - Several simultaneous starts end with exactly one collector, because the single-instance lock decides and the others exit.
+  - The collector keeps running after the editor closes.
+  - Unregistered directories never start one.
+  - `WFL_AUTOSTART=0` turns auto-start off.
+  - It never opens a browser.
 
 - **One page per project.** Each project page (`/p/<id>`, plus its `/state` and `/stream`) is built on the server from that project alone. Another project's sessions, labels and update notifications never reach it.
 - **Assignment stays in its project.** The session and the work order must both belong to the page's project. Anything else is rejected with 404/422.
