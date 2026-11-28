@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""WO-P9 multi-project soak.
+
+Drives the *real* installed `wfl-hook` with synthetic but realistic Claude sessions in the given
+(real) project directories, against a *separate* collector (its own data dir and port), so the
+user's real dashboard is never polluted. The projects are registered only in the soak data dir.
+
+Throughout the run it
+  * runs up to --max-concurrent sessions at once, spread over all projects,
+  * kills the soak collector with SIGKILL at random intervals (hooks spool and restart it),
+  * verifies EVERY session through the HTTP API against exactly what was sent,
+  * checks project isolation (per-project pages, overview) periodically,
+  * samples RSS / CPU / disk / loss counters every --sample-s seconds for the soak collector and
+    for the user's real collector.
+
+Outputs in --out: samples.csv, sessions.csv, events.log, summary.json (rewritten every sample).
+Stop early by creating <out>/STOP.
+"""
+import argparse, csv, json, os, random, signal, subprocess, sys, threading, time, urllib.parse
+from pathlib import Path
+
+HOME = Path.home()
+BIN = HOME / ".local/bin"
+CLK = os.sysconf("SC_CLK_TCK")
+
+p = argparse.ArgumentParser()
+p.add_argument("--out", required=True)
+p.add_argument("--projects", nargs="+", required=True)
+p.add_argument("--hours", type=float, default=24)
+p.add_argument("--port", type=int, default=8790)
+p.add_argument("--max-concurrent", type=int, default=6)
+p.add_argument("--start-every-s", type=float, default=10, help="mean seconds between session starts while active")
+p.add_argument("--active-min", type=float, default=40)
+p.add_argument("--idle-min", type=float, default=20)
+p.add_argument("--kill-every-min", type=float, default=45, help="mean minutes between collector kills")
+p.add_argument("--sample-s", type=float, default=60)
+p.add_argument("--isolation-every-min", type=float, default=10)
+a = p.parse_args()
+
+OUT = Path(a.out)
+DATA = OUT / "data"
+OUT.mkdir(parents=True, exist_ok=True)
+os.chmod(OUT, 0o700)
+ENV = dict(os.environ, WFL_DATA_DIR=str(DATA), WFL_PORT=str(a.port))
+ENV.pop("WFL_WORK_ORDER", None)
+T0 = time.time()
+END = T0 + a.hours * 3600
+lock = threading.Lock()
+stats = {"sessions_started": 0, "sessions_verified": 0, "sessions_mismatch": 0, "hook_calls": 0,
+         "hook_failures": 0, "kills": 0, "restarts_seen": 0, "isolation_checks": 0, "isolation_failures": 0}
+hook_ms = []  # (t, ms)
+
+
+def log(msg):
+    line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}"
+    with lock, open(OUT / "events.log", "a") as f:
+        f.write(line + "\n")
+
+
+def stopping():
+    return time.time() >= END or (OUT / "STOP").exists()
+
+
+def http(path, timeout=5):
+    import http.client
+    c = http.client.HTTPConnection("127.0.0.1", a.port, timeout=timeout)
+    try:
+        c.request("GET", path, headers={"Host": f"127.0.0.1:{a.port}"})
+        r = c.getresponse()
+        return r.status, r.read().decode()
+    finally:
+        c.close()
+
+
+def scan_wos(proj):
+    out = subprocess.run([str(BIN / "workflowlive"), "scan", "--project", proj], env=ENV, capture_output=True, text=True).stdout
+    wos = []
+    for pr in json.loads(out or "[]"):
+        if pr["repo"] != str(Path(proj).resolve()):
+            continue
+        for i in pr["initiatives"]:
+            if i["active"]:
+                wos += [(i["id"], w["id"]) for w in i["work_orders"] if not w["terminal"]]
+        return pr["id"], pr["repo"], wos
+    raise SystemExit(f"{proj} not scanned")
+
+
+# ---- collector processes --------------------------------------------------------------------
+def collectors():
+    soak, real = [], []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            if open(f"/proc/{d}/comm").read().strip() != "workflowlive":
+                continue
+            st = open(f"/proc/{d}/stat").read().rsplit(")", 1)[1].split()
+            if st[0] == "Z":
+                continue
+            env = open(f"/proc/{d}/environ", "rb").read().split(b"\0")
+        except OSError:
+            continue
+        if f"WFL_DATA_DIR={DATA}".encode() in env:
+            soak.append(int(d))
+        elif not any(e.startswith(b"WFL_DATA_DIR=") for e in env):
+            real.append(int(d))
+    return soak, real
+
+
+def proc_sample(pid):
+    try:
+        st = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+        ticks = int(st[11]) + int(st[12])
+        rss = next(int(l.split()[1]) for l in open(f"/proc/{pid}/status") if l.startswith("VmRSS:"))
+        return ticks, rss
+    except (OSError, StopIteration):
+        return None
+
+
+def dir_bytes(d):
+    total, parts = 0, {}
+    for f in Path(d).glob("*"):
+        if f.is_file():
+            n = f.stat().st_size
+            total += n
+            parts[f.name] = n
+    return total, parts
+
+
+# ---- hooks ------------------------------------------------------------------------------------
+def hook(payload, wo=None):
+    env = ENV if wo is None else dict(ENV, WFL_WORK_ORDER=wo)
+    t = time.perf_counter()
+    r = subprocess.run([str(BIN / "wfl-hook"), "claude"], input=json.dumps(payload).encode(), env=env, capture_output=True)
+    ms = (time.perf_counter() - t) * 1000
+    with lock:
+        stats["hook_calls"] += 1
+        hook_ms.append((time.time(), ms))
+        if r.returncode != 0 or r.stdout:
+            stats["hook_failures"] += 1
+
+
+def run_session(n, proj, pid, repo, wos):
+    sid = f"{n:08x}-soak-{random.getrandbits(32):08x}"
+    wo = None
+    if wos and random.random() < 0.5:
+        init, w = random.choice(wos)
+        wo = f"{init}/{w}"
+    k = random.randint(0, 6)
+    c = random.randint(0, k)
+    ended = random.random() < 0.8
+    cwd = repo
+    pause = lambda: time.sleep(random.uniform(0.1, 2.0))
+    base = {"session_id": sid, "cwd": cwd}
+    hook({**base, "hook_event_name": "SessionStart", "source": "startup"}, wo); pause()
+    hook({**base, "hook_event_name": "UserPromptSubmit", "prompt": "soak prompt (never stored)"}, wo); pause()
+    for i in range(1, k + 1):
+        hook({**base, "hook_event_name": "PostToolUse", "tool_name": "TaskCreate", "tool_use_id": f"{sid}-c{i}",
+              "tool_input": {"subject": f"Step {i}", "description": "soak description (never stored)"},
+              "tool_response": {"task": {"id": str(i), "subject": f"Step {i}"}}}, wo)
+    pause()
+    for i in range(1, c + 1):
+        for status in ("in_progress", "completed"):
+            hook({**base, "hook_event_name": "PostToolUse", "tool_name": "TaskUpdate", "tool_use_id": f"{sid}-u{i}-{status}",
+                  "tool_input": {"taskId": str(i), "status": status}, "tool_response": {"success": True}}, wo)
+            pause()
+        if random.random() < 0.1:
+            hook({**base, "hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "x"}, wo)
+    hook({**base, "hook_event_name": "Stop"}, wo)
+    if ended:
+        pause()
+        hook({**base, "hook_event_name": "SessionEnd", "reason": "prompt_input_exit"}, wo)
+    exp = {"sid": sid, "short": sid[:8], "project": pid, "wo": wo, "tasks": k, "completed": c, "ended": ended, "done_at": time.time()}
+    threading.Thread(target=verify, args=(exp,), daemon=True).start()
+
+
+# ---- verification -------------------------------------------------------------------------------
+wo_keys = {}  # (pid, "INIT/WO") -> key
+
+
+def find_session(exp):
+    pid = exp["project"]
+    if exp["wo"]:
+        key = wo_keys.get((pid, exp["wo"]))
+        if key is None:
+            code, body = http(f"/p/{pid}/state")
+            if code != 200:
+                return None
+            for i in json.loads(body)["projects"][0]["initiatives"]:
+                for w in i["work_orders"]:
+                    wo_keys[(pid, f"{i['id']}/{w['id']}")] = w["key"]
+            key = wo_keys.get((pid, exp["wo"]))
+        code, body = http(f"/p/{pid}/history?" + urllib.parse.urlencode({"wo": key, "limit": 50}))
+        if code != 200:
+            return None
+        sessions = json.loads(body)["sessions"]
+    else:
+        code, body = http(f"/p/{pid}/state")
+        if code != 200:
+            return None
+        sessions = json.loads(body)["unassigned"]
+    return next((s for s in sessions if s["session_short"] == exp["short"]), None)
+
+
+def verify(exp):
+    deadline = time.time() + 120  # covers a collector kill + restart + spool drain
+    why = "not found"
+    while time.time() < deadline:
+        time.sleep(3)
+        try:
+            s = find_session(exp)
+        except Exception as e:  # collector down right now
+            why = f"api: {e}"
+            continue
+        if s is None:
+            why = "not found"
+            continue
+        blocks = s["blocks"]
+        done = sum(1 for b in blocks if b["status"] == "completed")
+        ok = len(blocks) == exp["tasks"] and done == exp["completed"] and ((s["liveness"] == "ended") == exp["ended"])
+        ok = ok and s.get("lost") is None and (s["assoc_source"] == "env") == bool(exp["wo"])
+        if ok:
+            with lock:
+                stats["sessions_verified"] += 1
+            write_session(exp, "ok", "")
+            return
+        why = f"blocks={len(blocks)} done={done} liveness={s['liveness']} assoc={s['assoc_source']} lost={s.get('lost')}"
+    with lock:
+        stats["sessions_mismatch"] += 1
+    write_session(exp, "MISMATCH", why)
+    log(f"MISMATCH {exp} {why}")
+
+
+def write_session(exp, result, detail):
+    with lock:
+        new = not (OUT / "sessions.csv").exists()
+        with open(OUT / "sessions.csv", "a", newline="") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["done_at", "project", "sid", "wo", "tasks", "completed", "ended", "result", "detail", "verified_after_s"])
+            w.writerow([int(exp["done_at"]), exp["project"], exp["sid"], exp["wo"] or "", exp["tasks"], exp["completed"], exp["ended"], result, detail,
+                        round(time.time() - exp["done_at"], 1)])
+
+
+def isolation_check(projects):
+    try:
+        all_shorts = {}
+        pages = {}
+        for pid, repo, _ in projects:
+            code, body = http(f"/p/{pid}/state")
+            if code != 200:
+                return
+            pages[pid] = (repo, json.loads(body))
+        code, ov = http("/projects")
+        failures = []
+        if "soak-" in ov:
+            failures.append("overview contains session data")
+        for pid, (repo, v) in pages.items():
+            ss = list(v["unassigned"]) + [s for p_ in v["projects"] for i in p_["initiatives"] for w in i["work_orders"] for s in w["sessions"]]
+            for s in ss:
+                if s["repo"] != repo:
+                    failures.append(f"{pid} shows a session of {s['repo']}")
+                all_shorts.setdefault(s["session_short"], set()).add(pid)
+        failures += [f"session {k} on pages {sorted(v)}" for k, v in all_shorts.items() if len(v) > 1]
+        with lock:
+            stats["isolation_checks"] += 1
+            if failures:
+                stats["isolation_failures"] += 1
+        if failures:
+            log(f"ISOLATION FAILURE {failures[:5]}")
+    except Exception as e:
+        log(f"isolation check skipped: {e}")
+
+
+# ---- main loops -------------------------------------------------------------------------------
+def active_now():
+    cycle = (a.active_min + a.idle_min) * 60
+    return ((time.time() - T0) % cycle) < a.active_min * 60
+
+
+def load_loop(projects):
+    n = 0
+    running = []
+    while not stopping():
+        running = [t for t in running if t.is_alive()]
+        if active_now() and len(running) < a.max_concurrent:
+            pid, repo, wos = random.choice(projects)
+            n += 1
+            t = threading.Thread(target=run_session, args=(n, pid, repo, wos), daemon=True)
+            t.start()
+            running.append(t)
+            with lock:
+                stats["sessions_started"] += 1
+        time.sleep(random.expovariate(1 / a.start_every_s))
+    for t in running:
+        t.join(timeout=60)
+
+
+def kill_loop():
+    while not stopping():
+        time.sleep(random.expovariate(1 / (a.kill_every_min * 60)))
+        if stopping():
+            break
+        soak, _ = collectors()
+        for pid in soak:
+            os.kill(pid, signal.SIGKILL)
+            with lock:
+                stats["kills"] += 1
+            log(f"KILL -9 soak collector {pid} ({'active' if active_now() else 'idle'} phase)")
+
+
+def sample_loop(projects):
+    prev = {}
+    last_iso = 0
+    last_soak_pid = None
+    f = open(OUT / "samples.csv", "a", newline="")
+    w = csv.writer(f)
+    if f.tell() == 0:
+        w.writerow(["t", "elapsed_h", "phase", "soak_pid", "soak_rss_kb", "soak_cpu_pct", "real_pid", "real_rss_kb", "real_cpu_pct",
+                    "soak_disk_bytes", "real_disk_bytes", "spool_bytes", "lost_total", "sessions_started", "verified", "mismatch",
+                    "kills", "hook_p50_ms", "hook_p99_ms"])
+    while True:
+        now = time.time()
+        soak, real = collectors()
+        row_proc = {}
+        for name, pids in (("soak", soak), ("real", real)):
+            pid = pids[0] if pids else None
+            s = proc_sample(pid) if pid else None
+            cpu = ""
+            if s and prev.get(name) and prev[name][0] == pid:
+                cpu = round(100 * (s[0] - prev[name][1]) / CLK / (now - prev[name][2]), 2)
+            prev[name] = (pid, s[0], now) if s else None
+            row_proc[name] = (pid or "", s[1] if s else "", cpu)
+        if soak and last_soak_pid and soak[0] != last_soak_pid:
+            with lock:
+                stats["restarts_seen"] += 1
+            log(f"collector running again as {soak[0]} (was {last_soak_pid})")
+        last_soak_pid = soak[0] if soak else last_soak_pid
+        soak_disk, parts = dir_bytes(DATA)
+        real_disk, _ = dir_bytes(HOME / ".local/share/workflowlive")
+        try:
+            ls = json.load(open(DATA / "spool-stats.json"))
+            lost = sum(v["overflow"] + v["unreadable"] + v["rejected"] for v in ls["projects"].values())
+        except (OSError, ValueError):
+            lost = 0
+        with lock:
+            recent = sorted(ms for t, ms in hook_ms if t > now - 3600)
+            del hook_ms[: max(0, len(hook_ms) - 200000)]
+            st = dict(stats)
+        p50 = round(recent[len(recent) // 2], 2) if recent else ""
+        p99 = round(recent[int(len(recent) * 0.99) - 1], 2) if len(recent) >= 100 else ""
+        w.writerow([int(now), round((now - T0) / 3600, 3), "active" if active_now() else "idle", *row_proc["soak"], *row_proc["real"],
+                    soak_disk, real_disk, parts.get("spool.jsonl", 0), lost, st["sessions_started"], st["sessions_verified"],
+                    st["sessions_mismatch"], st["kills"], p50, p99])
+        f.flush()
+        summary = {"started": T0, "now": now, "elapsed_h": round((now - T0) / 3600, 3), "stats": st, "lost_events": lost,
+                   "soak_disk": parts, "hook_ms_last_hour": {"p50": p50, "p99": p99, "n": len(recent)}}
+        (OUT / "summary.json").write_text(json.dumps(summary, indent=1))
+        if now - last_iso > a.isolation_every_min * 60:
+            isolation_check(projects)
+            last_iso = now
+        if stopping():
+            break
+        time.sleep(a.sample_s)
+
+
+def main():
+    # Register the projects in the soak data dir only (real installer path, soak env): the
+    # projects' hook files already contain exactly these hooks, so they are rewritten unchanged.
+    projects = []
+    for proj in a.projects:
+        r = subprocess.run([str(BIN / "wfl-hook"), "install-claude", proj], env=ENV, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SystemExit(r.stderr)
+        projects.append(scan_wos(proj))
+    log(f"soak start: {a.hours} h, projects {[p[0] for p in projects]}, WOs {[len(p[2]) for p in projects]}, args {vars(a)}")
+    threads = [threading.Thread(target=load_loop, args=(projects,), daemon=True), threading.Thread(target=kill_loop, daemon=True)]
+    for t in threads:
+        t.start()
+    sample_loop(projects)
+    threads[0].join(timeout=120)
+    time.sleep(130)  # let the last verifications finish
+    sample_once = json.loads((OUT / "summary.json").read_text())
+    log(f"soak end: {json.dumps(sample_once['stats'])} lost={sample_once['lost_events']}")
+    for pid in collectors()[0]:
+        os.kill(pid, signal.SIGTERM)
+
+
+if __name__ == "__main__":
+    main()
