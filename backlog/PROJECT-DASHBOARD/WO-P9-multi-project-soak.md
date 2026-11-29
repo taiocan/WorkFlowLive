@@ -1,7 +1,7 @@
 ---
 artifact_type: work_order
 id: WO-P9
-status: IN_PROGRESS
+status: DONE
 actionable: true
 ---
 
@@ -91,4 +91,60 @@ Principle: bounded history is acceptable; silently missing history is not.
   - Deterministic regressions for F1a (cap, crash, restart, startup prune), double counting, the record bound and isolation.
   - An end-to-end test with the real binary (cap, rotation, `kill -9`).
   - Each new rule was checked by breaking it on purpose: recent protection, re-eviction dedup, persistence and live-first.
+
+### Verification of the remediation
+
+All runs share one setup:
+- separate data dir and port 8791; projects registered in the soak data dir only, with no project hook file touched;
+- deliberately small limits so evictions repeat: `WFL_MAX_SESSIONS=150`, `WFL_HARD_MAX_SESSIONS=200`, `WFL_RECENT_PROTECTION_S=1200`;
+- prune every 12 min (`WFL_TICK_MS=2000`), and a 256 KB log (`WFL_LOG_MAX_BYTES=262144`) so it rotates often;
+- `kill -9` about every 6 min; 40 min active / 20 min idle cycles; up to 8 concurrent sessions.
+
+Every run must pass all of these:
+- no session is missing without its own eviction record;
+- no mismatches, no lost events, no isolation failures;
+- each counter equals its records, and no record was dropped;
+- evictions, restarts and log rotations all actually happened.
+
+| Run | Build | Verdict | Notes |
+|---|---|---|---|
+| Accelerated 3 h | `c9e91f5` | **FAILED** (harness) | 2,340/2,340 sessions verified, 0 lost, 22 kills, 27 rotations, 0 isolation failures. A `kill -9` in the last idle phase left no collector, so the final audit could not connect. A post-hoc diagnostic audit (`AUDIT-POSTHOC`, not used as a pass) found 150 retained, 2,190 evicted with records and 0 missing. The harness was fixed in `d4d430e`: the audit starts the collector. |
+| Isolated P11 smoke test | `c9e91f5` binaries | **FAILED** 15/18 | Found F2: re-declaring a WO after a manual correction opened no new segment. Fixed in `a191998`. |
+| Accelerated 2 h (first attempt) | `d4d430e` | superseded | Stopped when F2 changed the binaries. Kept as `accel-2h-superseded`. |
+| Isolated P11 smoke test | `a191998` binaries | **PASSED** 18/18 | Transitions, historical attribution, manual precedence, re-declaration after a correction, resume, survival of `kill -9`, no command or prompt text stored, production never contacted. |
+| **Accelerated 2 h** | **`92a8c3d`** (clean tree) | **PASSED** | Details below. |
+
+**Details of the passing 2 h run:**
+- 1,584/1,584 sessions verified, 0 mismatches, 0 lost events.
+- Audit: 150 retained, 1,434 evicted with records, 0 missing, 0 counter mismatches, 0 records dropped.
+- 19 kills, 17 restarts, 18 rotations, 0 isolation failures. A late kill again left no collector, and the audit started it.
+- Collector RSS at most 11.5 MB; hook p99 at most 6.7 ms; disk at most 2.7 MB. Idle CPU averaged 0.43 % because of the 5× faster test tick (24 h run at the production tick: 0.07 %).
+
+**Build that passed:** `wfl-hook` `22ef4610…5c89`, `workflowlive` `92a6ad19…9b992`, `wfl` `f479a678…a1fe`. The source is identical to `a191998`.
+
+**Evidence:** `~/.local/share/workflowlive-p9/`. The run directories are read-only and have `*.MANIFEST.sha256` files.
+
+### Deployment (2026-11-29)
+
+1. **Rollback checkpoint:** `~/.local/share/workflowlive-rollback-20261129-182410`. It holds the old binaries, the full data dir (production collector stopped cleanly first), every project hook file and backup, and the git excludes, with sha256 for each.
+2. **State compatibility:** the old and new collector, each on a copy of the checkpoint, reconstruct identical shown sessions, blocks, sources, earlier counts, "removed by limit" counters and paginated histories for all 3 projects. The new counters start at 0.
+3. **P9 changes restored**, after re-checking that the current files differed from the backups only by P9 changes:
+   - Codeos `settings.local.json` and `.git/info/exclude` are byte-identical to the backups. Our installer's `settings.local.json.wfl-backup` was removed, after checking it held only our hooks. Codeos `git status` is clean.
+   - `WorkFlowLive/.claude`: only our two files were removed, then the folder itself, which was empty.
+   - The registry was restored from its backup.
+4. **Installed** the passing build from `target/release`; the installed hashes equal the tested ones. Production hooks were installed in Codeos, WorkFlowLive and EvidenceAtlas with `wfl-hook install-claude`, then relinked (approved for permanent use).
+5. **Hook configuration checked in all 3 projects:**
+   - all 8 events, each once, pointing at `~/.local/bin/wfl-hook`;
+   - the `PostToolUse` matcher includes `Bash`;
+   - other settings (`permissions`, `env`) and other hooks are preserved;
+   - the EvidenceAtlas Codex hook points at the same binary;
+   - no hook file is visible to git.
+6. **Production collector** started by `workflowlive open`, which printed the link and opened no browser. All 3 project views are identical to the pre-deployment snapshot. Delivery checked over the production socket with an unregistered-directory event: 5 ms, counted only, on no project page.
+7. **Non-interruption:** the hook exits 0, silently, in 4–5 ms, on garbage or empty input, a damaged registry with no collector, and an unwritable data dir.
+
+**Rollback procedure:**
+1. Stop the collector.
+2. Copy the failed deployment's data dir aside (`~/.local/share/workflowlive-failed-<ts>`).
+3. Put back the binaries, `data/` and the project hook files from the checkpoint, and restart with `workflowlive open`.
+4. Disclose the gap: events received between the deployment and the rollback are only in the preserved failed-deployment data. The old binary cannot read P11's `declare_wo` events, so the data dir is restored rather than kept.
 

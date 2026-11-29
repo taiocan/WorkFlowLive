@@ -102,3 +102,9 @@ Inferring the WO from file paths, branch names or prompts. Automatic switching w
 - **Retention:** `evicting_a_split_session_is_recorded_for_every_wo_it_touched`.
 - **Mutation checks:** both failed as expected. Dropping the segment filter failed 3 tests; letting a late update move a task failed the split test.
 - **Not yet deployed.** `./install.sh` was deliberately not run because the P9 soak is using the installed binaries. Run it after the soak: it installs the new binaries and re-links the hooks so Claude sessions also observe Bash.
+
+**Deployment (2026-11-29).**
+- An isolated smoke test with the candidate binaries first found F2 (re-declaring after a manual correction), fixed in `a191998`.
+- It then passed 18/18 with the build that also passed the accelerated soak.
+- That build was deployed in production (see WO-P9).
+
