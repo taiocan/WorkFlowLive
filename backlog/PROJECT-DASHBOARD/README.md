@@ -35,7 +35,7 @@ P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10 �
 | [WO-P6](WO-P6-auto-start.md) | PRODUCT | Auto-start collector on SessionStart | P3, P5 | DONE |
 | [WO-P7](WO-P7-open-command.md) | PRODUCT | `workflowlive open` + install on PATH | P4, P6 | DONE |
 | [WO-P8](WO-P8-resume-continuity.md) | PRODUCT | Resume continuity (only if P1 finds a defect) | P1 | CLOSED (not required) |
-| [WO-P9](WO-P9-multi-project-soak.md) | OPS | Multi-project soak | P1–P8 | PENDING |
+| [WO-P9](WO-P9-multi-project-soak.md) | OPS | Multi-project soak | P1–P8 | IN_PROGRESS (run 1 FAILED — cause identified; remediation under verification) |
 | [WO-P10](WO-P10-codex-live-run.md) | HUMAN+OPS | Codex live run | P6, 2026-12-02 | PENDING |
 | [WO-P11](WO-P11-agent-declared-wo.md) | PRODUCT | Agent-declared work order (`wfl wo`) | P9 | DONE (deploy after P9) |
 
