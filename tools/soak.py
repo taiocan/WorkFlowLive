@@ -431,19 +431,31 @@ def final_audit(projects):
             audit["missing"] += 1
             log(f"AUDIT MISSING {exp}")
     for pid, (_, _, r) in ev.items():
-        audit["records_dropped"] = r["records_dropped"]
+        # Expired eviction records make "evicted" unprovable for the oldest sessions: a run
+        # must stay within the record capacity to classify every session.
+        audit["records_dropped"] = max(audit["records_dropped"], r["records_dropped"])
         unlinked = sum(1 for e in r["evictions"] if not e["linked"])
         # Exact while no record was dropped; otherwise the counter may only be larger.
-        if (r["records_dropped"] == 0 and r["unassigned_removed"] != unlinked) or r["unassigned_removed"] < unlinked:
+        counted = r["unassigned_removed"] + r["unassigned_removed_unattributed"]
+        if (r["records_dropped"] == 0 and r["unassigned_removed"] != unlinked) or counted < unlinked:
             audit["counter_mismatch"] += 1
             log(f"AUDIT COUNTER {pid}: unassigned_removed={r['unassigned_removed']} records={unlinked}")
     log(f"audit {json.dumps(audit)}")
     return audit
 
 
+def build_info():
+    """Commit, working-tree state, binary hashes and effective configuration of this run."""
+    repo = Path(__file__).resolve().parent.parent
+    git = lambda *c: subprocess.run(["git", "-C", str(repo), *c], capture_output=True, text=True).stdout.strip()
+    return {"commit": git("rev-parse", "HEAD"), "dirty_files": len(git("status", "--porcelain").splitlines()),
+            "bin": str(BIN), "wfl_hook_sha256": sha256(BIN / "wfl-hook"), "workflowlive_sha256": sha256(BIN / "workflowlive"),
+            "collector_env": {k: v for k, v in ENV.items() if k.startswith("WFL_")}, "args": vars(a)}
+
+
 def sha256(path):
     import hashlib
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def main():
@@ -461,7 +473,9 @@ def main():
         json.dump(reg, f, indent=2)
     os.replace(tmp, DATA / "projects.json")
     log(f"soak start: {a.hours} h, projects {[p[0] for p in projects]}, WOs {[len(p[2]) for p in projects]}, args {vars(a)}")
-    log(f"binaries under test: wfl-hook {sha256(BIN / 'wfl-hook')}, workflowlive {sha256(BIN / 'workflowlive')} ({BIN})")
+    info = build_info()
+    (OUT / "BUILD.json").write_text(json.dumps(info, indent=1))
+    log(f"build under test: {json.dumps(info)}")
     threads = [threading.Thread(target=load_loop, args=(projects,), daemon=True), threading.Thread(target=kill_loop, daemon=True)]
     for t in threads:
         t.start()
@@ -475,10 +489,11 @@ def main():
     unverified = st["sessions_started"] - st["sessions_verified"] - st["sessions_evicted"] - st["sessions_mismatch"] - st["worker_errors"]
     failed = (st["worker_errors"] or st["hook_failures"] or st["sessions_mismatch"] or st["isolation_failures"] or lost
               or st["hook_calls"] == 0 or st["sessions_verified"] == 0 or unverified
-              or audit.get("missing") or audit.get("counter_mismatch") or audit.get("error"))
+              or audit.get("missing") or audit.get("counter_mismatch") or audit.get("error") or audit.get("records_dropped"))
     verdict = "FAILED" if failed else "PASSED"
     log(f"soak end: {verdict} {json.dumps(st)} lost={lost} unverified={unverified} audit={json.dumps(audit)}")
-    (OUT / "RESULT").write_text(f"{verdict}\n{json.dumps(st)}\nlost={lost} unverified={unverified}\naudit={json.dumps(audit)}\n")
+    (OUT / "RESULT").write_text(f"{verdict}\n{json.dumps(st)}\nlost={lost} unverified={unverified}\naudit={json.dumps(audit)}\n"
+                                f"build={json.dumps(info)}\n")
     for pid in collectors()[0]:
         os.kill(pid, signal.SIGTERM)
 

@@ -486,7 +486,8 @@ impl State {
 
     /// Above `lim.soft`, sessions are evicted in this order, oldest first within each group:
     /// tiers 1, 2, 3 of sessions not active within `lim.recent_us`, then — only while above
-    /// `lim.hard` — recently active sessions regardless of tier. Every eviction is counted
+    /// `lim.hard`, which overrides the protection — recently active sessions regardless of
+    /// tier: ended ones first, live ones last. Every eviction is counted
     /// (per WO, or per project for unassigned sessions) and recorded per session.
     pub fn prune_with(&mut self, now_us: u64, max_age_us: u64, idx: &dyn WoIndex, lim: Limits) {
         // Which sessions have a segment linked to an active WO right now (segment start → WO).
@@ -517,7 +518,10 @@ impl State {
                     let at = s.last_ts.max(s.ts_manual);
                     let recent = now_us.saturating_sub(at) <= lim.recent_us;
                     let tier = if linked.contains_key(k) { 3 } else if s.ts_active_link > 0 { 2 } else { 1 };
-                    (recent, if recent { 0 } else { tier }, at, k.clone())
+                    // Among recent sessions (forced out only above the hard cap) ended ones go
+                    // before live ones: a session still running is protected the longest.
+                    let rank = if recent { u8::from(s.ended.is_none()) } else { tier };
+                    (recent, rank, at, k.clone())
                 })
                 .collect();
             order.sort();

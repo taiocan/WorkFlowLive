@@ -133,11 +133,11 @@ A task label is the agent's own short title for a step. If a label itself is sen
     1. sessions never linked to an active WO;
     2. sessions that were linked but no longer are;
     3. sessions of active WOs, as a last resort.
-  - Only above 2,200 are recent sessions evicted too, oldest first, whatever their link. The hard limit is enforced whenever a new session arrives, not only at the hourly prune.
+  - Only above 2,200 are recent sessions evicted too: the hard limit overrides the protection. Ended sessions go first and live ones last, oldest first within each group, whatever their link. The hard limit is enforced whenever a new session arrives, not only at the hourly prune.
   - **No eviction is silent.** Every eviction is counted where it belongs and survives restarts and log rotation without double-counting:
     - An evicted session of an active WO is counted on that WO, which shows "N older session(s) removed by the storage limit".
-    - An evicted unassigned session is counted on its project, which shows "N older unassigned session(s) … removed by the storage limit". The per-project counter is exact. At most 512 projects have their own counter; beyond that they share one.
-    - Each eviction also leaves a per-session record. The last 5,000 records are kept, and how many were dropped is reported too. `GET /p/<id>/retention` lists, for that project only, the sessions held and the evictions recorded, so a verifier can tell a retained session from a legitimately evicted one and from one missing without explanation.
+    - An evicted unassigned session is counted on its project, which shows "N older unassigned session(s) … removed by the storage limit". The per-project counter is exact. At most 512 projects (or directories) have their own counter. Beyond that they share one, and every project page shows the shared count, since it may include that project.
+    - Each eviction also leaves a per-session record. The last 5,000 records are kept, and how many were dropped is reported too. Beyond that capacity, a session without a record can't be proven evicted, so a verification run must stay within it (`tools/soak.py` fails otherwise). `GET /p/<id>/retention` lists, for that project only, the sessions held and the evictions recorded, so a verifier can tell a retained session from a legitimately evicted one and from one missing without explanation.
     - A session that comes back after being evicted, through a late event, is marked "History incomplete: earlier activity … removed by the storage limit".
   - For tests, `WFL_MAX_SESSIONS`, `WFL_HARD_MAX_SESSIONS`, `WFL_RECENT_PROTECTION_S` and `WFL_LOG_MAX_BYTES` override these limits.
 - **History.** Each WO shows its 3 newest sessions. "Show N earlier sessions" pages through the rest, 20 at a time, via `/p/<id>/history?wo=<key>&before=<ts>&limit=<n>`. The history route follows the same project isolation as the rest of the page.

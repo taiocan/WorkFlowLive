@@ -215,6 +215,9 @@ function render() {
     if (p.unassigned_removed) {
       sec.append(el('div', 'warn', '⚠ ' + p.unassigned_removed + ' older unassigned session(s) of this project were removed by the storage limit.'));
     }
+    if (p.unassigned_removed_unattributed) {
+      sec.append(el('div', 'warn', '⚠ ' + p.unassigned_removed_unattributed + ' older unassigned session(s) that could not be attributed to a project (possibly including this one) were removed by the storage limit.'));
+    }
     for (const i of p.initiatives) {
       sec.append(el('div', 'init', i.id));
       const g = el('div', 'group');

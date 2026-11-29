@@ -129,6 +129,8 @@ pub struct RetentionView {
     pub retained: Vec<String>,
     /// Unassigned sessions of this project removed by the cap (exact).
     pub unassigned_removed: u64,
+    /// Removed unassigned sessions not counted per project (may include this project's).
+    pub unassigned_removed_unattributed: u64,
     /// Per-session eviction records of this project, oldest first.
     pub evictions: Vec<EvictionView>,
     /// Records dropped from the (all-project) eviction log; older evictions may lack a record.
@@ -148,6 +150,7 @@ pub fn retention(p: &Project, state: &State) -> RetentionView {
     RetentionView {
         retained: state.sessions.iter().filter(|(_, s)| mine(&s.repo)).map(|(k, _)| k.clone()).collect(),
         unassigned_removed: state.evicted_unassigned_for(&p.repo),
+        unassigned_removed_unattributed: state.evicted_unassigned_for(""),
         evictions: state
             .eviction_log
             .iter()
@@ -207,6 +210,9 @@ pub struct ProjectView {
     pub unattributed_lost: u64,
     /// Unassigned sessions of this project removed by the session cap (exact, durable).
     pub unassigned_removed: u64,
+    /// Removed unassigned sessions that could not be counted per project (unknown directory, or
+    /// beyond `MAX_COUNTED_REPOS`); shown on every project page, as they may include this one.
+    pub unassigned_removed_unattributed: u64,
     pub id: String,
     pub name: String,
     pub repo: String,
@@ -395,6 +401,7 @@ pub fn build(projects: &[Project], state: &State, now_us: u64) -> View {
             lost: Loss::default(),
             unattributed_lost: 0,
             unassigned_removed: state.evicted_unassigned_for(&p.repo),
+            unassigned_removed_unattributed: state.evicted_unassigned_for(""),
             id: p.id.clone(),
             name: p.name.clone(),
             repo: p.repo.clone(),
@@ -675,9 +682,32 @@ mod tests {
             start_at(&mut st, sid, A, wo, (i as u64 + 1) * 1_000);
         }
         st.prune_with(6_000, DAY, &Backlog(std::slice::from_ref(&p)), lim(2, 3, 10_000));
-        assert_eq!(evicted_log(&st), ["a", "b"], "all recent: oldest first, linked or not");
+        assert_eq!(evicted_log(&st), ["a", "b"], "the hard cap overrides protection: oldest first, linked or not");
         assert_eq!((st.evicted_unassigned_for(A), st.evicted_for(&wo1()).0), (1, 1));
         assert_eq!(st.sessions.len(), 3);
+        // Forced evictions are disclosed: on the WO, on the project, and per session.
+        let v = project_page(&p, &st);
+        let w = &v.projects[0].initiatives[0].work_orders[0];
+        assert_eq!((w.removed_by_limit, v.projects[0].unassigned_removed), (1, 1));
+        assert_eq!(retention(&p, &st).evictions.iter().map(|e| (e.key.as_str(), e.linked)).collect::<Vec<_>>(), [("claude:a", true), ("claude:b", false)]);
+    }
+
+    #[test]
+    fn above_the_hard_cap_live_sessions_outlast_ended_ones() {
+        let p = project(A, "WO-1");
+        let mut st = State::default();
+        for (i, sid) in ["live-old", "ended-mid", "live-new", "ended-new"].into_iter().enumerate() {
+            start_at(&mut st, sid, A, Some("WO-1"), (i as u64 + 1) * 1_000);
+        }
+        for (sid, ts) in [("ended-mid", 2_500), ("ended-new", 4_500)] {
+            let mut e = ev_at(sid, A, Some("WO-1"), ts);
+            e.kind = Kind::SessionEnd { reason: None };
+            st.apply(&e);
+        }
+        st.prune_with(6_000, DAY, &Backlog(std::slice::from_ref(&p)), lim(1, 2, 10_000));
+        assert_eq!(evicted_log(&st), ["ended-mid", "ended-new"], "ended sessions go first, though one is newer than a live one");
+        assert!(st.sessions.contains_key("claude:live-old") && st.sessions.contains_key("claude:live-new"));
+        assert_eq!(st.evicted_for(&wo1()).0, 2, "and are disclosed");
     }
 
     #[test]
@@ -756,6 +786,14 @@ mod tests {
         assert_eq!(st.eviction_log_dropped, n - crate::state::MAX_EVICTION_LOG as u64, "n + 1 sessions, 1 kept");
         assert_eq!(st.evicted_unassigned_for(A) + st.evicted_unassigned_for(""), n, "exact although records were dropped");
         assert_eq!(st.evicted_unassigned.len(), crate::state::MAX_COUNTED_REPOS + 1, "no unbounded growth");
+        // A verifier can see that evidence expired: beyond this point a session without a
+        // record is not provably evicted.
+        let r = retention(&project(A, "WO-1"), &st);
+        assert_eq!((r.records_dropped, r.evictions.len()), (100, crate::state::MAX_EVICTION_LOG), "the oldest (other project) record expired first");
+        assert_eq!(r.unassigned_removed + r.unassigned_removed_unattributed, n, "counters exact although records expired");
+        assert_eq!(r.unassigned_removed, 0, "this project came after the counted ones…");
+        let v = project_page(&project(A, "WO-1"), &st);
+        assert_eq!(v.projects[0].unassigned_removed_unattributed, n, "…so its page shows the shared count instead of nothing");
     }
 
     #[test]
