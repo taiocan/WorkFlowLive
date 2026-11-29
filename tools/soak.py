@@ -41,6 +41,8 @@ p.add_argument("--verify-s", type=float, default=120, help="how long one session
 p.add_argument("--tail-s", type=float, default=130, help="wait after the load for the last verifications")
 p.add_argument("--expect-eviction", action="store_true",
                help="accelerated run: fail unless sessions were evicted, the collector restarted after kills and the log rotated")
+p.add_argument("--audit-only", action="store_true",
+               help="only audit an existing --out (sessions.csv) against its data; writes AUDIT-POSTHOC, never RESULT")
 p.add_argument("--bin", default=str(Path.home() / ".local/bin"), help="directory of the wfl-hook / workflowlive binaries under test")
 p.add_argument("--collector-env", nargs="*", default=[], metavar="K=V",
                help="extra environment for the soak collector (inherited through the hook's auto-start), e.g. WFL_MAX_SESSIONS=150")
@@ -421,10 +423,30 @@ def sample_loop(projects):
         time.sleep(a.sample_s)
 
 
+def ensure_collector():
+    """The audit needs the collector: a kill late in an idle phase leaves none (no hook call
+    is left to auto-start it). Start it the way the hook would, and wait for it."""
+    if collectors()[0]:
+        return
+    subprocess.Popen([str(BIN / "workflowlive"), "serve"], env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        try:
+            if http("/health")[0] == 200:
+                log("collector started for the final audit")
+                return
+        except OSError:
+            pass
+        time.sleep(0.5)
+    log("collector did not start for the final audit")
+
+
 def final_audit(projects):
     """Every session produced: retained, evicted with its own record, or missing (a failure).
     Also checks each project's unassigned-eviction counter against its records."""
     audit = {"retained": 0, "evicted": 0, "missing": 0, "counter_mismatch": 0, "records_dropped": 0}
+    ensure_collector()
     try:
         ev = {pid: retention(pid) for pid, _, _ in projects}
     except Exception as e:
@@ -471,6 +493,19 @@ def sha256(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def audit_only():
+    with open(OUT / "sessions.csv") as f:
+        for row in csv.DictReader(f):
+            finished.append({"sid": row["sid"], "project": row["project"]})
+    pids = sorted({e["project"] for e in finished})
+    audit = final_audit([(pid, None, None) for pid in pids])
+    audit["sessions_in_csv"] = len(finished)
+    (OUT / "AUDIT-POSTHOC").write_text(json.dumps({"audit": audit, "build": build_info(), "at": time.strftime("%Y-%m-%dT%H:%M:%S")}, indent=1) + "\n")
+    print(json.dumps(audit))
+    for pid in collectors()[0]:
+        os.kill(pid, signal.SIGTERM)
+
+
 def main():
     # Register the projects in the soak data dir only, with the ids and canonical roots the
     # collector itself computes (`workflowlive scan`). The projects' own hook files are never
@@ -515,4 +550,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    audit_only() if a.audit_only else main()
