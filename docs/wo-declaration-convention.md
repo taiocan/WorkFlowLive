@@ -19,7 +19,7 @@ Declare only when you actually switch. Never declare a work order you are not wo
 - **A task belongs to the segment it was created in.** A late update to an earlier task does not follow the switch.
 - **A switch is not completion.** It does not imply completion or CodeOS acceptance.
 - **Bad declarations are flagged, not guessed.** An id that is unknown, ambiguous, not active, or in another project leaves the new segment unassigned, with the reason and a conflict note.
-- **Manual corrections are per segment.** A dashboard Assign or unlink corrects one segment only, and it always wins over that segment's declaration. It never blocks a later switch: a subsequent `wfl wo` opens a new segment that follows the new declaration.
+- **Manual corrections are per segment.** A dashboard Assign or unlink corrects one segment only, and it always wins over that segment's declaration. It never blocks a later switch: a subsequent `wfl wo` opens a new segment that follows the new declaration. That includes re-declaring the WO the correction replaced, because after the correction it is a switch. Without a correction, repeating the current declaration opens no new segment.
 
 **What gets recorded.** Only the parsed WO reference and the time. The command text and its output are never stored.
 

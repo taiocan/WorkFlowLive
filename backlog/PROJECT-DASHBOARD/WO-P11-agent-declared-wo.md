@@ -47,6 +47,7 @@ An agent can declare which work order it is working on now, for example `wfl wo 
     - the first segment: manual correction, then `WFL_WORK_ORDER`, then a WO ID in the first plan item;
     - later segments: manual correction for that segment, then the declared WO.
     - A manual correction never carries into a later segment, so it cannot disable a subsequent intentional `wfl wo` transition (review correction, 2026-11-28).
+    - A repeated identical declaration opens no new segment, unless that segment was manually corrected before it: then the repeat is a transition away from the corrected WO. The isolated P11 smoke test found this case on 2026-11-29; it is covered by `redeclaring_after_a_manual_correction_is_a_transition`.
   - An unknown, ambiguous, inactive or other-project WO leaves that segment unassigned. The reason and a conflict note are shown.
   - `--none` leaves it unassigned with the reason "agent declared no work order".
 - **Display.**

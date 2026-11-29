@@ -911,6 +911,33 @@ mod tests {
     }
 
     #[test]
+    fn redeclaring_after_a_manual_correction_is_a_transition() {
+        // Found by the P11 smoke test: declare WO-2, user corrects to WO-3, agent declares WO-2
+        // again — that is a switch away from the corrected WO and must open a new segment.
+        let p = project_wos(A, &["WO-1", "WO-2", "WO-3"]);
+        let mut st = State::default();
+        start_at(&mut st, "sr", A, Some("WO-1"), 1_000);
+        apply(&mut st, "sr", 2_000, declare(Some("WO-2")));
+        apply(&mut st, "sr", 3_000, task("1", "A", None));
+        apply(&mut st, "sr", 4_000, Kind::Assign { wo: Some(wkey("WO-3")), segment: Some(2_000) });
+        apply(&mut st, "sr", 4_500, declare(Some("WO-2")));
+        apply(&mut st, "sr", 5_000, task("2", "B", None));
+        let v = super::project(&p, &st, &spool::Stats::default(), 6_000);
+        assert_eq!(row(&v, "WO-3"), [("sr".to_string(), Some("manual"), "A:pending".to_string())], "the correction stays");
+        assert_eq!(row(&v, "WO-2"), [("sr".to_string(), Some("agent"), "B:pending".to_string())], "the new declaration takes effect");
+        // Without a correction, repeating a declaration is still no new segment.
+        apply(&mut st, "sr", 5_500, declare(Some("WO-2")));
+        assert_eq!(st.sessions["claude:sr"].segments().len(), 3);
+        // A correction made after a repeat covers it (no retroactive split): replay-stable.
+        let mut st2 = State::default();
+        start_at(&mut st2, "sq", A, None, 1_000);
+        apply(&mut st2, "sq", 2_000, declare(Some("WO-2")));
+        apply(&mut st2, "sq", 2_500, declare(Some("WO-2")));
+        apply(&mut st2, "sq", 3_000, Kind::Assign { wo: Some(wkey("WO-3")), segment: Some(2_000) });
+        assert_eq!(st2.sessions["claude:sq"].segments().len(), 2);
+    }
+
+    #[test]
     fn unresolvable_or_empty_declarations_leave_their_segment_unassigned() {
         let p = project_wos(A, &["WO-1"]);
         let other = "/nonexistent-wfl/b";

@@ -197,8 +197,12 @@ impl Session {
         let mut out = vec![Segment { index: 0, start: 0, end: None, declared: None }];
         for (ts, wo) in &self.declarations {
             let last = out.last_mut().unwrap();
-            if last.declared.as_ref() == Some(wo) {
-                continue; // same WO declared again: no new segment
+            // The same WO declared again is no new segment — unless the user corrected this
+            // segment by hand before it: then the declaration is an intentional transition
+            // away from the corrected WO, and a correction must never block one.
+            let corrected = self.manual_seg.get(&last.start).is_some_and(|(at, _)| at < ts);
+            if last.declared.as_ref() == Some(wo) && !corrected {
+                continue;
             }
             last.end = Some(*ts);
             let index = out.len();
