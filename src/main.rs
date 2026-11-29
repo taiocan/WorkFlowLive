@@ -236,7 +236,8 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
         )));
     }
     let (mut state, rep) = Store::replay(&dir);
-    let store = Store::open(&dir, LOG_MAX_BYTES)?;
+    let log_max = std::env::var("WFL_LOG_MAX_BYTES").ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v.max(4096)).unwrap_or(LOG_MAX_BYTES);
+    let store = Store::open(&dir, log_max)?;
     let projects = sources.scan().unwrap_or_else(|e| {
         eprintln!("workflowlive: {e} — monitoring only explicit --project/--projects-root flags until it is fixed");
         Sources { registry: None, ..sources.clone() }.scan().unwrap_or_default()
@@ -331,6 +332,7 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
         .route("/p/{id}/state", get(get_project_state))
         .route("/p/{id}/stream", get(project_stream))
         .route("/p/{id}/history", get(get_history))
+        .route("/p/{id}/retention", get(get_retention))
         .route("/events", post(post_event))
         .route("/assign", post(post_assign))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -617,6 +619,16 @@ async fn get_history(Ax(app): Ax<Shared>, AxPath(id): AxPath<String>, q: Result<
     }
 }
 
+/// Which of this project's sessions are held and which the session cap removed (verification).
+async fn get_retention(Ax(app): Ax<Shared>, AxPath(id): AxPath<String>, h: HeaderMap) -> Response {
+    if !host_ok(&h, app.port) {
+        return err(StatusCode::MISDIRECTED_REQUEST, "bad host");
+    }
+    let Some(p) = find_project(&app, &id) else { return not_found() };
+    let v = view::retention(&p, &app.state.lock().unwrap());
+    secure_headers(Json(v).into_response())
+}
+
 /// SSE of data-free "changed" pings for one audience; ended by the shutdown flag so a
 /// graceful stop never waits on browsers. A lagged receiver just triggers a refetch.
 fn change_stream(app: &App, want: Change) -> Response {
@@ -660,6 +672,11 @@ fn ingest(app: &App, e: Event) -> std::io::Result<bool> {
         let key = format!("{}:{}", e.provider.as_str(), e.session_id);
         (applied, st.sessions.get(&key).and_then(|s| s.repo.clone()))
     };
+    // The hard session cap holds between the periodic prunes too.
+    if applied && app.state.lock().unwrap().sessions.len() > workflowlive::state::Limits::from_env().hard {
+        let projects = app.projects.read().unwrap().clone();
+        app.state.lock().unwrap().prune(now_us(), SESSION_RETENTION_US, &view::Backlog(&projects));
+    }
     // Notify only the project the session's own directory belongs to (none if unknown).
     if let (true, Some(repo)) = (applied, repo) {
         let _ = app.tx.send(Change::Project(registry::project_id(&repo)));

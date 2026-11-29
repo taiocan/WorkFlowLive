@@ -16,7 +16,54 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 
 const DEDUP_WINDOW: usize = 20_000;
+/// Soft session cap: above it, sessions not active recently are evicted (see `State::prune`).
 pub const MAX_SESSIONS: usize = 2_000;
+/// Hard session cap: recently active sessions are evicted only above it.
+pub const HARD_MAX_SESSIONS: usize = 2_200;
+/// Sessions active within this period are protected from eviction up to the hard cap, whatever
+/// their association, so a session can still be found (and assigned) the next day.
+pub const RECENT_PROTECTION_US: u64 = 24 * 3600 * 1_000_000;
+/// Per-session eviction evidence kept (oldest dropped first, and counted).
+pub const MAX_EVICTION_LOG: usize = 5_000;
+/// Projects with their own eviction counter; further repositories share the unattributed one.
+pub const MAX_COUNTED_REPOS: usize = 512;
+
+/// Session limits. Defaults above; `WFL_MAX_SESSIONS`, `WFL_HARD_MAX_SESSIONS` and
+/// `WFL_RECENT_PROTECTION_S` override them (accelerated soak tests).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    pub soft: usize,
+    pub hard: usize,
+    pub recent_us: u64,
+}
+
+impl Limits {
+    pub const DEFAULT: Limits = Limits { soft: MAX_SESSIONS, hard: HARD_MAX_SESSIONS, recent_us: RECENT_PROTECTION_US };
+
+    pub fn from_env() -> Limits {
+        static L: std::sync::OnceLock<Limits> = std::sync::OnceLock::new();
+        *L.get_or_init(|| {
+            let n = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+            let soft = n("WFL_MAX_SESSIONS").map(|v| v.max(1) as usize).unwrap_or(MAX_SESSIONS);
+            let hard = n("WFL_HARD_MAX_SESSIONS").map(|v| v as usize).unwrap_or(HARD_MAX_SESSIONS).max(soft);
+            let recent_us = n("WFL_RECENT_PROTECTION_S").map(|v| v * 1_000_000).unwrap_or(RECENT_PROTECTION_US);
+            Limits { soft, hard, recent_us }
+        })
+    }
+}
+
+/// Evidence that one session was removed by the session cap.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Eviction {
+    pub key: String,
+    pub repo: Option<String>,
+    pub evicted_us: u64,
+    /// The session's last activity.
+    pub last_us: u64,
+    /// Whether it was linked to an active work order (counted on that WO) or not (counted on
+    /// its project as an unassigned session).
+    pub linked: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Task {
@@ -263,6 +310,16 @@ pub struct State {
     /// True once `evicted` itself had to be trimmed: counts are then lower bounds.
     #[serde(default)]
     pub evicted_truncated: bool,
+    /// Sessions not linked to an active WO removed by the session cap, per repository
+    /// ("" = unknown directory, or beyond `MAX_COUNTED_REPOS`). Exact, never trimmed.
+    #[serde(default)]
+    pub evicted_unassigned: BTreeMap<String, u64>,
+    /// Per-session evidence of every cap eviction, newest last, at most `MAX_EVICTION_LOG`.
+    #[serde(default)]
+    pub eviction_log: VecDeque<Eviction>,
+    /// Records dropped from `eviction_log` (their counts remain in the counters).
+    #[serde(default)]
+    pub eviction_log_dropped: u64,
 }
 
 /// Retention policy (WO-P2), enforced by `State::prune`:
@@ -419,10 +476,19 @@ impl State {
 
     /// Apply the retention policy (see `MAX_EVICTION_RECORDS` docs) with the default cap.
     pub fn prune(&mut self, now_us: u64, max_age_us: u64, idx: &dyn WoIndex) {
-        self.prune_with_cap(now_us, max_age_us, idx, MAX_SESSIONS)
+        self.prune_with(now_us, max_age_us, idx, Limits::from_env())
     }
 
+    /// A single cap, no protection of recent sessions.
     pub fn prune_with_cap(&mut self, now_us: u64, max_age_us: u64, idx: &dyn WoIndex, cap: usize) {
+        self.prune_with(now_us, max_age_us, idx, Limits { soft: cap, hard: cap, recent_us: 0 })
+    }
+
+    /// Above `lim.soft`, sessions are evicted in this order, oldest first within each group:
+    /// tiers 1, 2, 3 of sessions not active within `lim.recent_us`, then — only while above
+    /// `lim.hard` — recently active sessions regardless of tier. Every eviction is counted
+    /// (per WO, or per project for unassigned sessions) and recorded per session.
+    pub fn prune_with(&mut self, now_us: u64, max_age_us: u64, idx: &dyn WoIndex, lim: Limits) {
         // Which sessions have a segment linked to an active WO right now (segment start → WO).
         let mut linked: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
         for (k, s) in &self.sessions {
@@ -440,28 +506,49 @@ impl State {
         let last = |s: &Session| s.last_ts.max(s.ts_manual).max(s.ts_active_link);
         self.sessions.retain(|_, s| now_us.saturating_sub(last(s)) <= max_age_us);
 
-        if self.sessions.len() > cap {
-            // (tier, age key, session key): lower tiers and older sessions go first.
-            let mut order: Vec<(u8, u64, String)> = self
+        if self.sessions.len() > lim.soft {
+            // (recent, tier, age key, session key): unprotected, lower tiers and older go first.
+            // Order by the session's own activity: `ts_active_link` is "now" for every
+            // linked session and would make tier 3 alphabetical instead of oldest-first.
+            let mut order: Vec<(bool, u8, u64, String)> = self
                 .sessions
                 .iter()
                 .map(|(k, s)| {
+                    let at = s.last_ts.max(s.ts_manual);
+                    let recent = now_us.saturating_sub(at) <= lim.recent_us;
                     let tier = if linked.contains_key(k) { 3 } else if s.ts_active_link > 0 { 2 } else { 1 };
-                    // Order by the session's own activity: `ts_active_link` is "now" for every
-                    // linked session and would make tier 3 alphabetical instead of oldest-first.
-                    (tier, s.last_ts.max(s.ts_manual), k.clone())
+                    (recent, if recent { 0 } else { tier }, at, k.clone())
                 })
                 .collect();
             order.sort();
-            for (tier, _, k) in order.into_iter().take(self.sessions.len() - cap) {
-                self.sessions.remove(&k);
-                if tier == 3 {
+            // A session evicted before (it came back with a late event) is counted once.
+            let known: HashSet<String> = self.eviction_log.iter().map(|e| e.key.clone()).collect();
+            let mut left = self.sessions.len();
+            for (recent, _, at, k) in order {
+                if left <= lim.soft || (recent && left <= lim.hard) {
+                    break;
+                }
+                let Some(s) = self.sessions.remove(&k) else { continue };
+                left -= 1;
+                let is_linked = linked.contains_key(&k);
+                if is_linked {
                     // One record per linked segment, so each WO it touched can say so.
                     for (start, wo) in &linked[&k] {
                         let rec = if *start == 0 { k.clone() } else { format!("{k}@{start}") };
                         self.evicted.insert(rec, wo.clone());
                     }
+                } else if !known.contains(&k) {
+                    let mut repo = s.repo.clone().unwrap_or_default();
+                    if !self.evicted_unassigned.contains_key(&repo) && self.evicted_unassigned.len() >= MAX_COUNTED_REPOS {
+                        repo = String::new();
+                    }
+                    *self.evicted_unassigned.entry(repo).or_default() += 1;
                 }
+                self.eviction_log.push_back(Eviction { key: k, repo: s.repo.clone(), evicted_us: now_us, last_us: at, linked: is_linked });
+            }
+            while self.eviction_log.len() > MAX_EVICTION_LOG {
+                self.eviction_log.pop_front();
+                self.eviction_log_dropped += 1;
             }
         }
         // A session that is present again (e.g. resumed) is not "removed" any more.
@@ -480,6 +567,11 @@ impl State {
     /// Sessions of `wo` removed by the session cap, and whether that number is a lower bound.
     pub fn evicted_for(&self, wo: &str) -> (usize, bool) {
         (self.evicted.values().filter(|w| *w == wo).count(), self.evicted_truncated)
+    }
+
+    /// Unassigned sessions of `repo` removed by the session cap (exact).
+    pub fn evicted_unassigned_for(&self, repo: &str) -> u64 {
+        self.evicted_unassigned.get(repo).copied().unwrap_or(0)
     }
 
     /// Sessions whose recorded agent process no longer exists although no `SessionEnd` arrived.

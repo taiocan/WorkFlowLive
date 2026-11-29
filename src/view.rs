@@ -58,6 +58,10 @@ pub struct SessionView {
     /// Present when the agent split the session into several segments (`wfl wo`, WO-P11).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub segment: Option<SegmentView>,
+    /// The session was removed by the session cap once and came back with later events: what
+    /// is shown lacks its earlier history.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub earlier_removed: bool,
 }
 
 #[derive(Serialize)]
@@ -112,6 +116,48 @@ pub struct HistoryPage {
 
 pub const MAX_HISTORY_PAGE: usize = 50;
 
+fn evicted_keys(state: &State) -> std::collections::HashSet<&str> {
+    state.eviction_log.iter().map(|e| e.key.as_str()).collect()
+}
+
+/// Retention evidence of one project (`GET /p/<id>/retention`): which of its sessions are held,
+/// and which were removed by the session cap. Lets a verifier tell a retained session from a
+/// legitimately evicted one from one that is missing without explanation.
+#[derive(Serialize)]
+pub struct RetentionView {
+    /// Session keys of this project currently held.
+    pub retained: Vec<String>,
+    /// Unassigned sessions of this project removed by the cap (exact).
+    pub unassigned_removed: u64,
+    /// Per-session eviction records of this project, oldest first.
+    pub evictions: Vec<EvictionView>,
+    /// Records dropped from the (all-project) eviction log; older evictions may lack a record.
+    pub records_dropped: u64,
+}
+
+#[derive(Serialize)]
+pub struct EvictionView {
+    pub key: String,
+    pub evicted_us: u64,
+    pub last_us: u64,
+    pub linked: bool,
+}
+
+pub fn retention(p: &Project, state: &State) -> RetentionView {
+    let mine = |r: &Option<String>| r.as_deref() == Some(p.repo.as_str());
+    RetentionView {
+        retained: state.sessions.iter().filter(|(_, s)| mine(&s.repo)).map(|(k, _)| k.clone()).collect(),
+        unassigned_removed: state.evicted_unassigned_for(&p.repo),
+        evictions: state
+            .eviction_log
+            .iter()
+            .filter(|e| mine(&e.repo))
+            .map(|e| EvictionView { key: e.key.clone(), evicted_us: e.evicted_us, last_us: e.last_us, linked: e.linked })
+            .collect(),
+        records_dropped: state.eviction_log_dropped,
+    }
+}
+
 /// Sessions of one WO of one project, newest first, with `last_ts < before`.
 /// Built from that project alone, like `project()`. `None` if the WO is not active in it.
 pub fn history(p: &Project, state: &State, loss: &spool::Stats, now_us: u64, wo: &str, before: u64, limit: usize) -> Option<HistoryPage> {
@@ -131,6 +177,7 @@ pub fn history(p: &Project, state: &State, loss: &spool::Stats, now_us: u64, wo:
     found.sort_by_key(|(t, _, _)| std::cmp::Reverse(*t));
     let limit = limit.clamp(1, MAX_HISTORY_PAGE);
     let more = found.len() > limit;
+    let evicted = evicted_keys(state);
     let sessions: Vec<SessionView> = found
         .iter()
         .take(limit)
@@ -138,6 +185,7 @@ pub fn history(p: &Project, state: &State, loss: &spool::Stats, now_us: u64, wo:
             let (assoc, conflict) = associate_segment(s, seg, &idx);
             let mut v = session_view(s, seg, &assoc, conflict, now_us);
             v.lost = loss.session(&v.key);
+            v.earlier_removed = evicted.contains(v.key.as_str());
             v
         })
         .collect();
@@ -157,6 +205,8 @@ pub struct ProjectView {
     pub lost: Loss,
     /// Lost events whose project could not be determined (shown on every project page).
     pub unattributed_lost: u64,
+    /// Unassigned sessions of this project removed by the session cap (exact, durable).
+    pub unassigned_removed: u64,
     pub id: String,
     pub name: String,
     pub repo: String,
@@ -298,6 +348,7 @@ fn session_view(s: &Session, seg: &Segment, assoc: &Association, conflict: Optio
         lost: None,
         segment_start: seg.start,
         segment,
+        earlier_removed: false,
     }
 }
 
@@ -311,6 +362,7 @@ pub fn build(projects: &[Project], state: &State, now_us: u64) -> View {
     let mut unassigned = Vec::new();
     let mut unregistered_sessions = 0;
     let monitored: std::collections::HashSet<&str> = projects.iter().map(|p| p.repo.as_str()).collect();
+    let evicted = evicted_keys(state);
     for s in state.sessions.values() {
         // Isolation: a session belongs to the project its own directory resolves to, or to none.
         if !s.repo.as_deref().is_some_and(|r| monitored.contains(r)) {
@@ -322,7 +374,8 @@ pub fn build(projects: &[Project], state: &State, now_us: u64) -> View {
         for seg in s.segments() {
             let (assoc, conflict) = associate_segment(s, &seg, &idx);
             let at = segment_activity(s, &seg);
-            let sv = session_view(s, &seg, &assoc, conflict, now_us);
+            let mut sv = session_view(s, &seg, &assoc, conflict, now_us);
+            sv.earlier_removed = evicted.contains(sv.key.as_str());
             match &assoc {
                 Association::Assigned { wo, .. } => by_wo.entry(wo.clone()).or_default().push((at, sv)),
                 Association::Unassigned { .. } => {
@@ -341,6 +394,7 @@ pub fn build(projects: &[Project], state: &State, now_us: u64) -> View {
         .map(|p| ProjectView {
             lost: Loss::default(),
             unattributed_lost: 0,
+            unassigned_removed: state.evicted_unassigned_for(&p.repo),
             id: p.id.clone(),
             name: p.name.clone(),
             repo: p.repo.clone(),
@@ -578,6 +632,145 @@ mod tests {
         let ids: Vec<_> = h.sessions.iter().map(|s| s.session_short.as_str()).collect();
         assert_eq!(ids, ["s7", "s6", "s5", "s4", "s3", "s2"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----- WO-P9 remediation: bounded history, never silently missing ---------------------
+    fn lim(soft: usize, hard: usize, recent_us: u64) -> crate::state::Limits {
+        crate::state::Limits { soft, hard, recent_us }
+    }
+    fn wo1() -> String {
+        WoKey { repo: A.into(), initiative: "INIT".into(), wo: "WO-1".into() }.as_string()
+    }
+    fn evicted_log(st: &State) -> Vec<&str> {
+        st.eviction_log.iter().map(|e| e.key.trim_start_matches("claude:")).collect()
+    }
+
+    #[test]
+    fn recent_sessions_survive_a_cap_full_of_linked_history() {
+        let p = project(A, "WO-1");
+        let idx = Backlog(std::slice::from_ref(&p));
+        let mut st = State::default();
+        for i in 1..=4u64 {
+            start_at(&mut st, &format!("l{i}"), A, Some("WO-1"), i * 1_000);
+        }
+        start_at(&mut st, "u-old", A, None, 500);
+        start_at(&mut st, "u-new", A, None, 90_000); // unlinked, but recent
+        st.prune_with(100_000, DAY, &idx, lim(4, 5, 20_000));
+        assert!(st.sessions.contains_key("claude:u-new"), "a recent session is protected whatever its link");
+        assert_eq!(evicted_log(&st), ["u-old", "l1"], "unprotected first: tier 1, then the oldest linked");
+        assert_eq!(st.evicted_unassigned_for(A), 1);
+        assert_eq!(st.evicted_for(&wo1()), (1, false));
+        let v = project_page(&p, &st);
+        assert_eq!(v.projects[0].unassigned_removed, 1, "shown on the project page");
+        let r = retention(&p, &st);
+        assert_eq!(r.retained.len(), 4);
+        assert_eq!(r.evictions.iter().map(|e| (e.key.as_str(), e.linked)).collect::<Vec<_>>(), [("claude:u-old", false), ("claude:l1", true)]);
+    }
+
+    #[test]
+    fn above_the_hard_cap_recent_sessions_go_oldest_first_and_are_counted() {
+        let p = project(A, "WO-1");
+        let mut st = State::default();
+        for (i, (sid, wo)) in [("a", Some("WO-1")), ("b", None), ("c", Some("WO-1")), ("d", None), ("e", None)].into_iter().enumerate() {
+            start_at(&mut st, sid, A, wo, (i as u64 + 1) * 1_000);
+        }
+        st.prune_with(6_000, DAY, &Backlog(std::slice::from_ref(&p)), lim(2, 3, 10_000));
+        assert_eq!(evicted_log(&st), ["a", "b"], "all recent: oldest first, linked or not");
+        assert_eq!((st.evicted_unassigned_for(A), st.evicted_for(&wo1()).0), (1, 1));
+        assert_eq!(st.sessions.len(), 3);
+    }
+
+    #[test]
+    fn session_limit_and_restart_keep_recent_sessions_and_count_evictions_once() {
+        let dir = std::env::temp_dir().join(format!("wfl-p9r-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = project(A, "WO-1");
+        let idx = || Backlog(std::slice::from_ref(&p));
+        let l = lim(4, 5, 20_000);
+        let mut store = crate::store::Store::open(&dir, 1 << 20).unwrap();
+        let mut st = State::default();
+        let add = |st: &mut State, store: &mut crate::store::Store, e: Event| {
+            st.apply(&e);
+            store.append(&e, st).unwrap();
+        };
+        for i in 1..=4u64 {
+            add(&mut st, &mut store, ev_at(&format!("l{i}"), A, Some("WO-1"), i * 1_000)); // fill the cap
+        }
+        add(&mut st, &mut store, ev_at("u", A, None, 50_000));
+        let mut end = ev_at("u", A, None, 50_001);
+        end.kind = Kind::SessionEnd { reason: None };
+        add(&mut st, &mut store, end);
+        // kill -9 the moment the session ends, restart: replay, then the startup prune.
+        drop(store);
+        let (mut back, _) = crate::store::Store::replay(&dir);
+        back.prune_with(51_000, DAY, &idx(), l);
+        assert!(back.sessions.contains_key("claude:u"), "the soak's failure: the just-ended session survives the restart");
+        assert_eq!((evicted_log(&back), back.evicted_for(&wo1()).0), (vec!["l1"], 1), "room is made from old history, and counted");
+        // Later, no longer recent, it is evicted — counted. Crash before that is checkpointed:
+        // replay rebuilds it from the log and the startup prune evicts it again, counted once.
+        let mut store = crate::store::Store::open(&dir, 1 << 20).unwrap();
+        add(&mut back, &mut store, ev_at("n", A, Some("WO-1"), 199_000));
+        drop(store);
+        back.prune_with(200_000, DAY, &idx(), l);
+        assert_eq!((back.evicted_unassigned_for(A), evicted_log(&back)), (1, vec!["l1", "u"]));
+        let (mut again, _) = crate::store::Store::replay(&dir);
+        again.prune_with(200_000, DAY, &idx(), l);
+        assert_eq!((again.evicted_unassigned_for(A), again.evicted_for(&wo1()).0, again.sessions.len()), (1, 1, 4));
+        assert!(!again.sessions.contains_key("claude:u") && evicted_log(&again).contains(&"u"));
+        // Log rotation (checkpoint) and another restart: the evidence is durable, no double count.
+        let mut store = crate::store::Store::open(&dir, 1 << 20).unwrap();
+        store.checkpoint(&again).unwrap();
+        drop(store);
+        let (mut back2, rep) = crate::store::Store::replay(&dir);
+        assert!(rep.from_checkpoint);
+        back2.prune_with(300_000, DAY, &idx(), l);
+        assert_eq!((back2.evicted_unassigned_for(A), back2.evicted_for(&wo1()).0, back2.sessions.len()), (1, 1, 4));
+        assert!(evicted_log(&back2).contains(&"u"));
+        // A late event re-creates the evicted session: it is flagged incomplete, and evicting
+        // it again does not count it twice.
+        let mut late = ev_at("u", A, None, 300_500);
+        late.kind = Kind::Stop;
+        back2.apply(&late);
+        let v = project_page(&p, &back2);
+        assert!(v.unassigned.iter().any(|s| s.session_short == "u" && s.earlier_removed), "earlier history marked as removed");
+        back2.prune_with(400_000, DAY, &idx(), l);
+        assert_eq!(back2.evicted_unassigned_for(A), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eviction_evidence_is_bounded_and_counters_stay_exact() {
+        let mut st = State::default();
+        let n = crate::state::MAX_EVICTION_LOG as u64 + 100;
+        for i in 0..n {
+            start_at(&mut st, &format!("s{i}"), A, None, 1_000 + i);
+        }
+        // Repositories beyond the counted ones share the unattributed counter.
+        for i in 0..crate::state::MAX_COUNTED_REPOS {
+            st.evicted_unassigned.insert(format!("/r{i}"), 0);
+        }
+        start_at(&mut st, "elsewhere", "/nonexistent-wfl/z", None, 500);
+        st.prune_with(1_000_000, DAY, &Backlog(&[]), lim(1, 1, 0));
+        assert_eq!(st.eviction_log.len(), crate::state::MAX_EVICTION_LOG);
+        assert_eq!(st.eviction_log_dropped, n - crate::state::MAX_EVICTION_LOG as u64, "n + 1 sessions, 1 kept");
+        assert_eq!(st.evicted_unassigned_for(A) + st.evicted_unassigned_for(""), n, "exact although records were dropped");
+        assert_eq!(st.evicted_unassigned.len(), crate::state::MAX_COUNTED_REPOS + 1, "no unbounded growth");
+    }
+
+    #[test]
+    fn retention_evidence_is_isolated_per_project() {
+        let (pa, pb) = (project(A, "WO-1"), project("/nonexistent-wfl/b", "WO-1"));
+        let mut st = State::default();
+        start_at(&mut st, "a-old", A, None, 1_000);
+        start_at(&mut st, "b-old", "/nonexistent-wfl/b", None, 1_100);
+        start_at(&mut st, "a-new", A, None, 5_000);
+        start_at(&mut st, "b-new", "/nonexistent-wfl/b", None, 5_100);
+        st.prune_with(9_000, DAY, &Backlog(&[pa.clone(), pb.clone()]), lim(2, 2, 0));
+        let ra = retention(&pa, &st);
+        assert_eq!((ra.retained.clone(), ra.unassigned_removed), (vec!["claude:a-new".to_string()], 1));
+        assert_eq!(ra.evictions.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["claude:a-old"]);
+        assert!(!serde_json::to_string(&ra).unwrap().contains("b-"), "nothing of the other project");
     }
 
     // ----- WO-P11: agent-declared work order, split by time ---------------------------------

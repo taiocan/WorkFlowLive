@@ -8,7 +8,10 @@ user's real dashboard is never polluted. The projects are registered only in the
 Throughout the run it
   * runs up to --max-concurrent sessions at once, spread over all projects,
   * kills the soak collector with SIGKILL at random intervals (hooks spool and restart it),
-  * verifies EVERY session through the HTTP API against exactly what was sent,
+  * verifies EVERY session through the HTTP API against exactly what was sent, and classifies a
+    session it cannot find as legitimately evicted (it has its own eviction record in
+    /p/<id>/retention) or unexplained missing (a failure),
+  * audits every session once more at the end: retained, evicted (with a record), or missing,
   * checks project isolation (per-project pages, overview) periodically,
   * samples RSS / CPU / disk / loss counters every --sample-s seconds for the soak collector and
     for the user's real collector.
@@ -20,7 +23,6 @@ import argparse, csv, json, os, random, signal, subprocess, sys, threading, time
 from pathlib import Path
 
 HOME = Path.home()
-BIN = HOME / ".local/bin"
 CLK = os.sysconf("SC_CLK_TCK")
 
 p = argparse.ArgumentParser()
@@ -37,18 +39,27 @@ p.add_argument("--sample-s", type=float, default=60)
 p.add_argument("--isolation-every-min", type=float, default=10)
 p.add_argument("--verify-s", type=float, default=120, help="how long one session's verification may retry")
 p.add_argument("--tail-s", type=float, default=130, help="wait after the load for the last verifications")
+p.add_argument("--bin", default=str(Path.home() / ".local/bin"), help="directory of the wfl-hook / workflowlive binaries under test")
+p.add_argument("--collector-env", nargs="*", default=[], metavar="K=V",
+               help="extra environment for the soak collector (inherited through the hook's auto-start), e.g. WFL_MAX_SESSIONS=150")
 a = p.parse_args()
 
 OUT = Path(a.out)
 DATA = OUT / "data"
 OUT.mkdir(parents=True, exist_ok=True)
 os.chmod(OUT, 0o700)
+BIN = Path(a.bin)
 ENV = dict(os.environ, WFL_DATA_DIR=str(DATA), WFL_PORT=str(a.port))
 ENV.pop("WFL_WORK_ORDER", None)
+for kv in a.collector_env:
+    k, _, v = kv.partition("=")
+    if not k.startswith("WFL_") or k in ("WFL_DATA_DIR", "WFL_PORT"):
+        raise SystemExit(f"--collector-env: {kv!r} is not an allowed WFL_ setting")
+    ENV[k] = v
 T0 = time.time()
 END = T0 + a.hours * 3600
 lock = threading.Lock()
-stats = {"sessions_started": 0, "sessions_verified": 0, "sessions_mismatch": 0, "hook_calls": 0,
+stats = {"sessions_started": 0, "sessions_verified": 0, "sessions_evicted": 0, "sessions_mismatch": 0, "hook_calls": 0,
          "hook_failures": 0, "kills": 0, "restarts_seen": 0, "isolation_checks": 0, "isolation_failures": 0, "worker_errors": 0}
 hook_ms = []  # (t, ms)
 
@@ -182,11 +193,23 @@ def _run_session(n, pid, repo, wos):
         pause()
         hook({**base, "hook_event_name": "SessionEnd", "reason": "prompt_input_exit"}, wo)
     exp = {"sid": sid, "short": sid[:8], "project": pid, "wo": wo, "tasks": k, "completed": c, "ended": ended, "done_at": time.time()}
+    with lock:
+        finished.append(exp)
     threading.Thread(target=verify, args=(exp,), daemon=True).start()
 
 
 # ---- verification -------------------------------------------------------------------------------
 wo_keys = {}  # (pid, "INIT/WO") -> key
+finished = []  # every session the load produced (for the final audit)
+
+
+def retention(pid):
+    """(retained keys, evicted keys) of one project, from its own retention evidence."""
+    code, body = http(f"/p/{pid}/retention")
+    if code != 200:
+        raise RuntimeError(f"retention {pid}: {code}")
+    r = json.loads(body)
+    return set(r["retained"]), {e["key"] for e in r["evictions"]}, r
 
 
 def find_session(exp):
@@ -225,6 +248,16 @@ def verify(exp):
             continue
         if s is None:
             why = "not found"
+            try:
+                _, evicted, _ = retention(exp["project"])
+            except Exception as e:
+                why = f"not found; retention api: {e}"
+                continue
+            if f"claude:{exp['sid']}" in evicted:  # removed by the session cap, with its own record
+                with lock:
+                    stats["sessions_evicted"] += 1
+                write_session(exp, "evicted", "eviction record")
+                return
             continue
         blocks = s["blocks"]
         done = sum(1 for b in blocks if b["status"] == "completed")
@@ -375,31 +408,77 @@ def sample_loop(projects):
         time.sleep(a.sample_s)
 
 
+def final_audit(projects):
+    """Every session produced: retained, evicted with its own record, or missing (a failure).
+    Also checks each project's unassigned-eviction counter against its records."""
+    audit = {"retained": 0, "evicted": 0, "missing": 0, "counter_mismatch": 0, "records_dropped": 0}
+    try:
+        ev = {pid: retention(pid) for pid, _, _ in projects}
+    except Exception as e:
+        audit["error"] = repr(e)
+        log(f"AUDIT ERROR {e!r}")
+        return audit
+    with lock:
+        done = list(finished)
+    for exp in done:
+        retained, evicted, _ = ev[exp["project"]]
+        key = f"claude:{exp['sid']}"
+        if key in retained:
+            audit["retained"] += 1
+        elif key in evicted:
+            audit["evicted"] += 1
+        else:
+            audit["missing"] += 1
+            log(f"AUDIT MISSING {exp}")
+    for pid, (_, _, r) in ev.items():
+        audit["records_dropped"] = r["records_dropped"]
+        unlinked = sum(1 for e in r["evictions"] if not e["linked"])
+        # Exact while no record was dropped; otherwise the counter may only be larger.
+        if (r["records_dropped"] == 0 and r["unassigned_removed"] != unlinked) or r["unassigned_removed"] < unlinked:
+            audit["counter_mismatch"] += 1
+            log(f"AUDIT COUNTER {pid}: unassigned_removed={r['unassigned_removed']} records={unlinked}")
+    log(f"audit {json.dumps(audit)}")
+    return audit
+
+
+def sha256(path):
+    import hashlib
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+
+
 def main():
-    # Register the projects in the soak data dir only (real installer path, soak env): the
-    # projects' hook files already contain exactly these hooks, so they are rewritten unchanged.
-    projects = []
-    for proj in a.projects:
-        r = subprocess.run([str(BIN / "wfl-hook"), "install-claude", proj], env=ENV, capture_output=True, text=True)
-        if r.returncode != 0:
-            raise SystemExit(r.stderr)
-        projects.append(scan_wos(proj))
+    # Register the projects in the soak data dir only, with the ids and canonical roots the
+    # collector itself computes (`workflowlive scan`). The projects' own hook files are never
+    # touched, so a build under test (--bin) cannot re-point the user's real hooks.
+    projects = [scan_wos(proj) for proj in a.projects]
+    DATA.mkdir(parents=True, exist_ok=True)
+    os.chmod(DATA, 0o700)
+    reg = {"v": 1, "projects": sorted(({"id": pid, "path": repo, "registered_us": int(time.time() * 1e6)} for pid, repo, _ in projects),
+                                      key=lambda e: e["path"])}
+    tmp = DATA / "projects.json.tmp.soak"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(reg, f, indent=2)
+    os.replace(tmp, DATA / "projects.json")
     log(f"soak start: {a.hours} h, projects {[p[0] for p in projects]}, WOs {[len(p[2]) for p in projects]}, args {vars(a)}")
+    log(f"binaries under test: wfl-hook {sha256(BIN / 'wfl-hook')}, workflowlive {sha256(BIN / 'workflowlive')} ({BIN})")
     threads = [threading.Thread(target=load_loop, args=(projects,), daemon=True), threading.Thread(target=kill_loop, daemon=True)]
     for t in threads:
         t.start()
     sample_loop(projects)
     threads[0].join(timeout=120)
     time.sleep(a.tail_s)  # let the last verifications finish
+    audit = final_audit(projects)
     with lock:
         st = dict(stats)
     lost = json.loads((OUT / "summary.json").read_text())["lost_events"]
-    unverified = st["sessions_started"] - st["sessions_verified"] - st["sessions_mismatch"] - st["worker_errors"]
+    unverified = st["sessions_started"] - st["sessions_verified"] - st["sessions_evicted"] - st["sessions_mismatch"] - st["worker_errors"]
     failed = (st["worker_errors"] or st["hook_failures"] or st["sessions_mismatch"] or st["isolation_failures"] or lost
-              or st["hook_calls"] == 0 or st["sessions_verified"] == 0 or unverified)
+              or st["hook_calls"] == 0 or st["sessions_verified"] == 0 or unverified
+              or audit.get("missing") or audit.get("counter_mismatch") or audit.get("error"))
     verdict = "FAILED" if failed else "PASSED"
-    log(f"soak end: {verdict} {json.dumps(st)} lost={lost} unverified={unverified}")
-    (OUT / "RESULT").write_text(f"{verdict}\n{json.dumps(st)}\nlost={lost} unverified={unverified}\n")
+    log(f"soak end: {verdict} {json.dumps(st)} lost={lost} unverified={unverified} audit={json.dumps(audit)}")
+    (OUT / "RESULT").write_text(f"{verdict}\n{json.dumps(st)}\nlost={lost} unverified={unverified}\naudit={json.dumps(audit)}\n")
     for pid in collectors()[0]:
         os.kill(pid, signal.SIGTERM)
 

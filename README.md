@@ -124,15 +124,22 @@ A task label is the agent's own short title for a step. If a label itself is sen
 
 **Bounds.**
 - When `events.jsonl` reaches 4 MB, the state is checkpointed into `state.json` and the log moves to `events.prev.jsonl`. Disk use is about 8 MB of log plus the checkpoint. A 30,000-event stress test left 2.8 MB + 4.0 MB + 0.7 MB, and server RSS was 6 MB.
-- The checkpoint is bounded by at most 2,000 sessions, at most 200 tasks per session, and a 20,000-id dedup window.
+- The checkpoint is bounded by at most 2,200 sessions (2,000 normally, see below), at most 200 tasks per session, a 20,000-id dedup window and 5,000 eviction records.
 - **Retention policy for sessions:**
   - A session linked to a WO in an **active** initiative is kept as long as it stays linked. After the link ends, it is kept for 7 more days. A link ends when the initiative closes, the project is unregistered, or the session is unlinked.
   - Every other session is kept for 7 days after its last event.
-  - Above 2,000 sessions, the oldest are evicted first, in this order:
+  - **Recent sessions are protected.** A session active within the last 24 hours is never evicted while there are at most 2,200 sessions, linked or not. You can still find a session, and assign it, the next day.
+  - Above 2,000 sessions, the oldest of the other sessions are evicted first, in this order:
     1. sessions never linked to an active WO;
     2. sessions that were linked but no longer are;
     3. sessions of active WOs, as a last resort.
-  - Each tier-3 eviction is recorded. The WO then shows "N older session(s) removed by the storage limit", and the count survives restarts without double-counting.
+  - Only above 2,200 are recent sessions evicted too, oldest first, whatever their link. The hard limit is enforced whenever a new session arrives, not only at the hourly prune.
+  - **No eviction is silent.** Every eviction is counted where it belongs and survives restarts and log rotation without double-counting:
+    - An evicted session of an active WO is counted on that WO, which shows "N older session(s) removed by the storage limit".
+    - An evicted unassigned session is counted on its project, which shows "N older unassigned session(s) … removed by the storage limit". The per-project counter is exact. At most 512 projects have their own counter; beyond that they share one.
+    - Each eviction also leaves a per-session record. The last 5,000 records are kept, and how many were dropped is reported too. `GET /p/<id>/retention` lists, for that project only, the sessions held and the evictions recorded, so a verifier can tell a retained session from a legitimately evicted one and from one missing without explanation.
+    - A session that comes back after being evicted, through a late event, is marked "History incomplete: earlier activity … removed by the storage limit".
+  - For tests, `WFL_MAX_SESSIONS`, `WFL_HARD_MAX_SESSIONS`, `WFL_RECENT_PROTECTION_S` and `WFL_LOG_MAX_BYTES` override these limits.
 - **History.** Each WO shows its 3 newest sessions. "Show N earlier sessions" pages through the rest, 20 at a time, via `/p/<id>/history?wo=<key>&before=<ts>&limit=<n>`. The history route follows the same project isolation as the rest of the page.
 - Torn lines are skipped on replay.
 

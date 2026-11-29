@@ -102,6 +102,7 @@ function sessionBlock(s, withUnassign) {
   const wrap = el('div');
   wrap.append(sessionMeta(s, withUnassign));
   if (lossTotal(s.lost)) wrap.append(el('div', 'warn', '⚠ History incomplete: ' + lossTotal(s.lost) + ' event(s) lost — ' + lossText(s.lost)));
+  if (s.earlier_removed) wrap.append(el('div', 'warn', '⚠ History incomplete: earlier activity of this session was removed by the storage limit'));
   if (s.conflict) wrap.append(el('div', 'warn', '⚠ ' + s.conflict));
   wrap.append(track(s));
   return wrap;
@@ -210,6 +211,9 @@ function render() {
     }
     if (p.unattributed_lost) {
       sec.append(el('div', 'warn', '⚠ ' + p.unattributed_lost + ' lost event(s) could not be attributed to any project.'));
+    }
+    if (p.unassigned_removed) {
+      sec.append(el('div', 'warn', '⚠ ' + p.unassigned_removed + ' older unassigned session(s) of this project were removed by the storage limit.'));
     }
     for (const i of p.initiatives) {
       sec.append(el('div', 'init', i.id));
