@@ -39,6 +39,8 @@ p.add_argument("--sample-s", type=float, default=60)
 p.add_argument("--isolation-every-min", type=float, default=10)
 p.add_argument("--verify-s", type=float, default=120, help="how long one session's verification may retry")
 p.add_argument("--tail-s", type=float, default=130, help="wait after the load for the last verifications")
+p.add_argument("--expect-eviction", action="store_true",
+               help="accelerated run: fail unless sessions were evicted, the collector restarted after kills and the log rotated")
 p.add_argument("--bin", default=str(Path.home() / ".local/bin"), help="directory of the wfl-hook / workflowlive binaries under test")
 p.add_argument("--collector-env", nargs="*", default=[], metavar="K=V",
                help="extra environment for the soak collector (inherited through the hook's auto-start), e.g. WFL_MAX_SESSIONS=150")
@@ -60,7 +62,8 @@ T0 = time.time()
 END = T0 + a.hours * 3600
 lock = threading.Lock()
 stats = {"sessions_started": 0, "sessions_verified": 0, "sessions_evicted": 0, "sessions_mismatch": 0, "hook_calls": 0,
-         "hook_failures": 0, "kills": 0, "restarts_seen": 0, "isolation_checks": 0, "isolation_failures": 0, "worker_errors": 0}
+         "hook_failures": 0, "kills": 0, "restarts_seen": 0, "isolation_checks": 0, "isolation_failures": 0, "worker_errors": 0,
+         "rotations_seen": 0}
 hook_ms = []  # (t, ms)
 
 
@@ -357,6 +360,7 @@ def sample_loop(projects):
     prev = {}
     last_iso = 0
     last_soak_pid = None
+    last_prev = None  # identity of events.prev.jsonl: changes on every log rotation
     f = open(OUT / "samples.csv", "a", newline="")
     w = csv.writer(f)
     if f.tell() == 0:
@@ -380,6 +384,15 @@ def sample_loop(projects):
                 stats["restarts_seen"] += 1
             log(f"collector running again as {soak[0]} (was {last_soak_pid})")
         last_soak_pid = soak[0] if soak else last_soak_pid
+        try:
+            stp = os.stat(DATA / "events.prev.jsonl")
+            ident = (stp.st_ino, stp.st_mtime_ns)
+            if ident != last_prev:
+                with lock:
+                    stats["rotations_seen"] += 1
+                last_prev = ident
+        except OSError:
+            pass
         soak_disk, parts = dir_bytes(DATA)
         real_disk, _ = dir_bytes(HOME / ".local/share/workflowlive")
         try:
@@ -490,6 +503,9 @@ def main():
     failed = (st["worker_errors"] or st["hook_failures"] or st["sessions_mismatch"] or st["isolation_failures"] or lost
               or st["hook_calls"] == 0 or st["sessions_verified"] == 0 or unverified
               or audit.get("missing") or audit.get("counter_mismatch") or audit.get("error") or audit.get("records_dropped"))
+    if a.expect_eviction and not (audit.get("evicted") and st["restarts_seen"] and st["rotations_seen"]):
+        log(f"EXPECTED STRESS MISSING evicted={audit.get('evicted')} restarts={st['restarts_seen']} rotations={st['rotations_seen']}")
+        failed = True
     verdict = "FAILED" if failed else "PASSED"
     log(f"soak end: {verdict} {json.dumps(st)} lost={lost} unverified={unverified} audit={json.dumps(audit)}")
     (OUT / "RESULT").write_text(f"{verdict}\n{json.dumps(st)}\nlost={lost} unverified={unverified}\naudit={json.dumps(audit)}\n"
