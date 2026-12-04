@@ -2,15 +2,24 @@
 
 Use this convention when an agent moves from one work order to another inside the same session. It's optional: without it, a session keeps the WO it started with (`WFL_WORK_ORDER` or its plan), and you correct it with **Assign** in the dashboard.
 
-WorkFlow Live never edits your project instructions. To adopt the convention, paste this block where you give the agent its context, for example `AGENTS.md`, `CLAUDE.md` or the WO prompt:
+WorkFlow Live never edits your project instructions. To adopt the convention, put this block where the agent reads its local instructions. The recommended place is a project-local, uncommitted `CLAUDE.local.md` in the project root, excluded from git through `.git/info/exclude`. That keeps governed project files such as CodeOS's `CLAUDE.md` and `AGENTS.md` unchanged. `AGENTS.md`, `CLAUDE.md` or the WO prompt also work where the project allows it.
 
 ```markdown
-## Work-order declaration (WorkFlow Live)
-When `wfl` is available and you start working on a different work order in this session, declare it
-with a shell command first. It has no other effect.
-- `wfl wo WO-B2`            (use `INITIATIVE/WO-B2` if the id exists in several initiatives)
-- `wfl wo --none`           (when you stop working on any work order)
-Declare only when you actually switch. Never declare a work order you are not working on.
+## Work-order declaration (WorkFlow Live, optional)
+WorkFlow Live is a passive observability dashboard with no governance or execution authority:
+a declaration never starts, completes, approves or accepts anything, and the project's own
+rules (CodeOS) always take precedence.
+- When you start executing a work order, or intentionally switch to another one in this
+  session, declare it once with a shell command: `wfl wo WO-B2` (use `INITIATIVE/WO-B2` if the
+  id exists in several initiatives). This includes executing an authorized review or planning
+  work order.
+- Do not declare a work order that is only mentioned or discussed.
+- Use `wfl wo --none` only when you intentionally leave work-order context, never just because
+  a turn or reply ends. Earlier work stays attributed to its work order.
+- If declaring would need extra permission, user approval or escalation, skip it. If `wfl` is
+  unavailable or fails, continue normally: do not retry, investigate or report it. Never
+  interrupt development for the dashboard.
+- Use task or plan tools only when they help the work itself, never just for the dashboard.
 ```
 
 **What happens.**

@@ -47,3 +47,18 @@ This table is the only place WO status is kept, and front matter must match it.
 - Per-project processes and ports.
 - Opening a browser automatically.
 - Transcript backfill.
+
+## Operational use (2026-12)
+
+- **P9 and P11 are closed.** P9 is REMEDIATED — VERIFIED, with run 1 kept as FAILED — cause identified. P11 was deployed on 2026-11-29.
+- **Production hooks** are permanent in Codeos, WorkFlowLive and EvidenceAtlas.
+- **Installed, awaiting live-use verification (2026-12-04):**
+  - The optional `wfl wo` convention, in a project-local, uncommitted `CLAUDE.local.md` in all three projects (excluded through `.git/info/exclude`; text in `docs/wo-declaration-convention.md`). Governed CodeOS files are unchanged.
+  - Claude task tools turned on in Codeos and WorkFlowLive. EvidenceAtlas already had them.
+  - Agents use the tools naturally. No plan is ever required for the dashboard.
+- **Live-use verification** happens in the next legitimate session in each project, with no artificial pilots:
+  - `/memory` lists `CLAUDE.local.md`;
+  - an agent's `wfl wo` shows as a segment "linked via agent declaration";
+  - task blocks appear when the agent plans.
+- **WO-P10** (Codex live run) is now eligible, subject to its prerequisites, and stays separate from this rollout.
+- From here on, changes follow observed defects or demonstrated usability needs.
