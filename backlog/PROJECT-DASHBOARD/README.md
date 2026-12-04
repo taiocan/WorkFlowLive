@@ -21,7 +21,7 @@ WorkFlow Live stays outside CodeOS governance. These WOs carry no Codeos gate li
 
 ## Execution order
 
-P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10 → P11. P2 and P5 can also proceed independently. `After` is planning order only.
+P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10 → P11 → P12 (alongside P10). P2 and P5 can also proceed independently. `After` is planning order only.
 
 ## Work orders
 
@@ -36,8 +36,9 @@ P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10 �
 | [WO-P7](WO-P7-open-command.md) | PRODUCT | `workflowlive open` + install on PATH | P4, P6 | DONE |
 | [WO-P8](WO-P8-resume-continuity.md) | PRODUCT | Resume continuity (only if P1 finds a defect) | P1 | CLOSED (not required) |
 | [WO-P9](WO-P9-multi-project-soak.md) | OPS | Multi-project soak | P1–P8 | DONE (REMEDIATED — VERIFIED: run 1 FAILED — cause identified; remediation verified 2026-11-29) |
-| [WO-P10](WO-P10-codex-live-run.md) | HUMAN+OPS | Codex live run | P6, 2026-12-02 | PENDING |
+| [WO-P10](WO-P10-codex-live-run.md) | HUMAN+OPS | Codex live integration verification | P6 | PENDING |
 | [WO-P11](WO-P11-agent-declared-wo.md) | PRODUCT | Agent-declared work order (`wfl wo`) | P9 | DONE (deployed 2026-11-29) |
+| [WO-P12](WO-P12-operational-e2e-acceptance.md) | HUMAN+OPS | Operational E2E acceptance (Claude Code, verification only) | P11 rollout | PENDING |
 
 This table is the only place WO status is kept, and front matter must match it.
 
@@ -60,5 +61,7 @@ This table is the only place WO status is kept, and front matter must match it.
   - `/memory` lists `CLAUDE.local.md`;
   - an agent's `wfl wo` shows as a segment "linked via agent declaration";
   - task blocks appear when the agent plans.
-- **WO-P10** (Codex live run) is now eligible, subject to its prerequisites, and stays separate from this rollout.
+- **WO-P10** (Codex live integration) is now eligible and stays separate from this rollout. Codex 0.173.0 still exposes no plan tool, so Codex sessions show as unstructured activity; that is an integration limitation.
+- **WO-P12** (operational E2E acceptance, verification only) gathers evidence of the Claude Code journey during normal work. WorkFlow Live is fully operationally verified only when P10 and P12 are done.
+- **After P10, maintenance mode:** no feature expansion. Changes only for defects or usability needs shown in everyday use.
 - From here on, changes follow observed defects or demonstrated usability needs.
