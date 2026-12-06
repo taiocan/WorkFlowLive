@@ -1,7 +1,7 @@
 ---
 artifact_type: work_order
 id: WO-P14
-status: REOPENED
+status: DEPLOYED
 actionable: true
 ---
 
@@ -86,3 +86,16 @@ The rendered EvidenceAtlas, WorkFlowLive and Codeos pages were reviewed against 
 - **Correction to the cause analysis above.** Matching timestamps in the Codex log against production events showed that `write_stdin` polls mostly fire **no** hook event. The live "Other" comes from real commands a generic vocabulary cannot name (`python3`, CodeOS tools, mixed commands), not from polling. The 130 polls counted earlier were in the Codex log, not in hook events.
 - **Native signals found:** both agents' `Stop` hook carries `last_assistant_message` (the agent's own turn summary). Codex `apply_patch` is a separate tool our `Bash` matcher misses. Claude Read/Edit/Write are invisible only because of the matcher. Codex exposes no plan or goal to hooks.
 - **Next:** a rendered concept separating specified WO scope, agent-reported progress and observed technical activity, approved by the user before production code. The failure evidence above is kept.
+
+### Revised design: implemented and deployed (2026-12-06)
+
+Status: **DEPLOYED — AWAITING LIVE-USE VERIFICATION**. Acceptance criterion 2 (the user judges it informative) can only be met in ordinary use; passing tests is not acceptance.
+
+- **Concept gate:** a rendered concept built from real data was approved by the user, including storing the bounded turn summary.
+- **Implemented (`497cecc`):** WO scope extraction, the `Stop` turn summary, per-segment counts with a counting window, Claude file-tool and Codex `apply_patch` matchers, and the three-layer UI. The observed blocks are removed.
+- **Rendered verification before deployment:** an isolated collector on a copy of production data (own dir, port and socket; auto-start off), fed real-shape payloads through the real hook binaries (the real Codex segment's commands and closing message; Claude Read/Edit/Bash/Stop). The real UI was rendered headlessly and compared with the concept. This found two gaps, both fixed before deployment:
+  - counts claimed the whole segment although counting began at deployment (now "since <first counted observation>");
+  - "last: implement" wording (now the same words as the counts).
+  Contamination check: no test session in production.
+- **Deployment (19:40):** rollback `~/.local/share/workflowlive-rollback-20261206-194026` (binaries, data, all hook files). Old and new collectors on copies gave identical views apart from the intended fields; production views were unchanged after the restart; installed hashes match (workflowlive `7b69ef2d…`, wfl-hook `5a535d5f…`, wfl `2886064f…`). Hooks re-installed in all three projects: only the matchers changed. Codex asks for hook review at its next start.
+- **Pending (ordinary use):** whether Codex reports `apply_patch` under one of the installed names; and the user's judgement of informativeness with Claude and Codex.

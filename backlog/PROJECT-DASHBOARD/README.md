@@ -40,7 +40,7 @@ P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10 �
 | [WO-P11](WO-P11-agent-declared-wo.md) | PRODUCT | Agent-declared work order (`wfl wo`) | P9 | DONE (deployed 2026-11-29) |
 | [WO-P12](WO-P12-operational-e2e-acceptance.md) | HUMAN+OPS | Operational E2E acceptance (Claude Code, verification only) | P11 rollout | PENDING |
 | [WO-P13](WO-P13-codex-lifecycle-attribution.md) | PRODUCT | Correct Codex lifecycle attribution (observed defect) | P10 finding | DEPLOYED — AWAITING LIVE-USE VERIFICATION (2026-12-06) |
-| [WO-P14](WO-P14-activity-blocks.md) | PRODUCT | Activity-based blocks (usability need) | P13 | REOPENED (2026-12-06: objective unmet in use) |
+| [WO-P14](WO-P14-activity-blocks.md) | PRODUCT | Activity-based blocks (usability need) | P13 | DEPLOYED — AWAITING LIVE-USE VERIFICATION (revised design, 2026-12-06) |
 
 This table is the only place WO status is kept, and front matter must match it.
 
