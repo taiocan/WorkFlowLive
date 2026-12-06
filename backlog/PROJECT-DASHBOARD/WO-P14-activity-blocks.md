@@ -20,8 +20,8 @@ Each session shows three separate layers: WO scope quoted from the WO file, the 
 | Layer | Source | Shown |
 |---|---|---|
 | Work order scope | WO file | Deliverable (first paragraph, ≤140 chars) and acceptance criteria (collapsed). Never tracked or ticked off. |
-| Agent | the agent | Plan blocks exactly as before. Otherwise "No plan reported by the agent" and its end-of-turn summary: first paragraph of `last_assistant_message`, ≤139 chars, stored. |
-| Observed | hooks | One muted line per segment: counting window, turns, reads/searches, edits, builds, test/check runs, git and other commands, last activity. No blocks, no animation. |
+| Agent | the agent | Plan blocks exactly as before. Otherwise "No structured plan reported" and its end-of-turn summary, labelled "Last reported summary · end of turn HH:MM": first paragraph of `last_assistant_message`, ≤139 chars, stored. |
+| Observed | hooks | One muted line per segment: "Last observed activity: <kind> · <how long ago>". No counters, no blocks, no animation. *(Amended 2026-12-06 by user decision; previously a line of counts.)* |
 
 - Hooks observe Claude's native file tools (Read, Edit, Write, MultiEdit, NotebookEdit, Grep, Glob) and Codex `apply_patch`; inputs and outputs are never kept.
 - The first design's observed blocks are removed.
@@ -32,7 +32,7 @@ Each session shows three separate layers: WO scope quoted from the WO file, the 
 2. The user judges the dashboard informative in ordinary development with Claude and Codex.
 3. Claude plan visualisation is unchanged.
 4. No command, file content, prompt or message text beyond the bounded summary is stored (privacy test).
-5. Counts never claim more than was counted: the window starts at the first counted observation.
+5. Counts never claim more than was counted: the window starts at the first counted observation. *(Since the 2026-12-06 amendment no counts are shown, so this criterion no longer applies to the page; the stored per-segment counts still keep their window.)*
 6. Hooks stay fail-open and within performance limits; existing history stays readable.
 
 ## Exclusions
@@ -99,3 +99,14 @@ Status: **DEPLOYED — AWAITING LIVE-USE VERIFICATION**. Acceptance criterion 2 
   Contamination check: no test session in production.
 - **Deployment (19:40):** rollback `~/.local/share/workflowlive-rollback-20261206-194026` (binaries, data, all hook files). Old and new collectors on copies gave identical views apart from the intended fields; production views were unchanged after the restart; installed hashes match (workflowlive `7b69ef2d…`, wfl-hook `5a535d5f…`, wfl `2886064f…`). Hooks re-installed in all three projects: only the matchers changed. Codex asks for hook review at its next start.
 - **Pending (ordinary use):** whether Codex reports `apply_patch` under one of the installed names; and the user's judgement of informativeness with Claude and Codex.
+
+### Simplification by user decision (2026-12-06, 21:22)
+
+The user reviewed the revised design: the three-layer model is right, but not every layer deserves equal prominence. Decisions: keep WO title and objective, criteria collapsed, the native plan, the last summary when no plan exists, session status, and the last observed activity with its timestamp; **remove the operation counters**; **stop expanding the activity classification**.
+
+- **Change (UI only):** the observed line is now "Last observed activity: file edit · 12s ago"; labels are "No structured plan reported" and "Last reported summary · end of turn HH:MM" (the time is when the agent ended that turn, not when the line was rendered). Footer and README updated. The collector still stores the per-segment counts; they are no longer shown. Removing them from storage would be another redesign cycle, which the user ruled out.
+- **Summary privacy:** already covered: first paragraph only, ≤139 chars, sanitized; nothing else of the message is stored (privacy test in `tests/activity.rs`; README privacy table).
+- **Rendered verification:** the real UI rendered headlessly from saved production state (EvidenceAtlas and WorkFlowLive) matched the user's preferred layout before deployment. All test suites pass.
+- **Deployment (21:22):** rollback `~/.local/share/workflowlive-rollback-20261206-212247` (previous collector `7b69ef2d…`, state). New collector `7308088d…`; hooks and `wfl` unchanged (not rebuilt into place). The served `app.js` equals the repository's.
+- **Permanent rules (user, 2026-12-06):** prefer native information over inferred information; never duplicate authoritative project data; never introduce agent interference for observability; never confuse observed activity with verified progress; never add a visual element without identifiable user value.
+- **Implementation stopped.** Further changes only when actual usage justifies them. Status stays DEPLOYED — AWAITING LIVE-USE VERIFICATION until the user judges the page informative.

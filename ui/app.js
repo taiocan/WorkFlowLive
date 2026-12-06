@@ -76,36 +76,22 @@ function sessionMeta(s, withUnassign) {
 function said(s) {
   if (!s.summary) return null;
   const box = el('div', 'said');
-  box.append(el('span', 'src', 'Agent · end of turn ' + hhmm(s.summary.at_us)), el('q', '', s.summary.text));
+  box.append(el('span', 'src', 'Last reported summary · end of turn ' + hhmm(s.summary.at_us)), el('q', '', s.summary.text));
   return box;
 }
 
-// WO-P14: what the hooks observed in this segment, as counts: activity, not progress.
+// WO-P14: the latest tool call the hooks observed in this segment: activity, not progress.
 function observedLine(s) {
   const o = s.observed;
-  if (!o) return null;
-  const n = (k, one, many) => (o[k] ? o[k] + ' ' + (o[k] === 1 ? one : many) : null);
-  const LAST = { Explore: 'read/search', Implement: 'edit', Build: 'build', Test: 'test/check run', Git: 'git command', Other: 'other command' };
-  const parts = [
-    o.since_us ? 'since ' + hhmm(o.since_us) : null,
-    o.turns ? o.turns + (o.turns === 1 ? ' turn' : ' turns') : null,
-    n('explore', 'read/search', 'reads/searches'),
-    n('implement', 'edit', 'edits'),
-    n('build', 'build', 'builds'),
-    n('test', 'test/check run', 'test/check runs'),
-    n('git', 'git command', 'git commands'),
-    n('other', 'other command', 'other commands'),
-    o.last_label ? 'last: ' + LAST[o.last_label] + ' ' + ago(o.last_us) : null,
-  ].filter(Boolean);
-  const line = el('div', 'obs-line');
-  line.append(el('span', 'src', 'Observed'), document.createTextNode(parts.join(' · ')));
-  return line;
+  if (!o || !o.last_label) return null;
+  const LAST = { Explore: 'read/search', Implement: 'file edit', Build: 'build', Test: 'test/check run', Git: 'git command', Other: 'other command' };
+  return el('div', 'obs-line', 'Last observed activity: ' + LAST[o.last_label] + ' · ' + ago(o.last_us));
 }
 
 function track(s) {
   if (!s.blocks.length) {
     // No plan: say so plainly; the agent's words and the observed line follow.
-    if (s.summary || s.observed) return el('div', 'noplan', 'No plan reported by the agent');
+    if (s.summary || s.observed) return el('div', 'noplan', 'No structured plan reported');
     return el('div', 'unstructured', 'Unstructured activity — no plan reported' + (s.last_tool ? ' · last tool: ' + s.last_tool : ''));
   }
   const t = el('div', 'track');

@@ -77,7 +77,7 @@ wfl-hook install-codex ~/projects/EvidenceAtlas     # writes .codex/hooks.json
 ```
 
 - Codex runs project hooks only after you review them once. Start `codex` in the project and choose "Trust all and continue".
-- Codex (0.172–0.174) has no plan tool, so Codex sessions show no blocks. What they do show (WO-P14): the agent's own end-of-turn summary, and one line of observed counts (turns, reads/searches, edits, builds, test/check runs, git and other commands). The optional `wfl progress` convention still gives structured blocks; see `docs/progress-convention.md` and `docs/WO-04-codex-investigation.md`.
+- Codex (0.172–0.174) has no plan tool, so Codex sessions show no blocks. What they do show (WO-P14): the agent's own end-of-turn summary, and the last observed activity (kind of tool call and how long ago). The optional `wfl progress` convention still gives structured blocks; see `docs/progress-convention.md` and `docs/WO-04-codex-investigation.md`.
 - Codex hooks run inside a shared `codex app-server`, so no process identifies one Codex session. A Codex session ends on its `SessionEnd` hook; without one, long silence shows as unknown (WO-P13).
 
 To link a session to a work order, start the agent with `WFL_WORK_ORDER=WO-B1 claude`, or `BASELINE/WO-B1` if the ID is ambiguous. The link is resolved in this order:
@@ -103,8 +103,8 @@ A conflicting ID is flagged, and the existing link is never switched silently.
 | Backlog: … | The status quoted verbatim from the initiative README, which is authoritative. A disagreeing WO file shows a ⚠. |
 | Work order scope | The deliverable and acceptance criteria quoted from the WO file. Never tracked or ticked off. |
 | Agent · end of turn "…" | The agent's own closing message for its last turn, first paragraph, shortened. Its claim, not verified. |
-| Observed · counts | Tool calls counted per kind (fixed vocabulary; unrecognised = other commands). Activity, not progress. |
-| Unstructured activity | No plan, no summary and no counted activity, so nothing is invented. |
+| Last observed activity | Kind of the latest tool call (fixed vocabulary; unrecognised = other command) and how long ago. Activity, not progress. |
+| Unstructured activity | No plan, no summary and no observed activity, so nothing is invented. |
 
 Initiatives are shown only while at least one WO is not terminal (`DONE`, `ACCEPTED`, `CLOSED`, `SUPERSEDED`, `CANCELLED`, `WITHDRAWN`). `_archive` is never scanned.
 
