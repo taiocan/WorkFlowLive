@@ -21,7 +21,7 @@ WorkFlow Live stays outside CodeOS governance. These WOs carry no Codeos gate li
 
 ## Execution order
 
-P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10 → P11 → P12 (alongside P10). P2 and P5 can also proceed independently. `After` is planning order only.
+P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10 → P11 → P12 (alongside P10) → P13 → P14. P10's results are recorded after P13 is deployed. P2 and P5 can also proceed independently. `After` is planning order only.
 
 ## Work orders
 
@@ -39,6 +39,8 @@ P1 → P3 → P4 → P2 → P5 → P6 → P7 → P8 (if needed) → P9 → P10 �
 | [WO-P10](WO-P10-codex-live-run.md) | HUMAN+OPS | Codex live integration verification | P6 | PENDING |
 | [WO-P11](WO-P11-agent-declared-wo.md) | PRODUCT | Agent-declared work order (`wfl wo`) | P9 | DONE (deployed 2026-11-29) |
 | [WO-P12](WO-P12-operational-e2e-acceptance.md) | HUMAN+OPS | Operational E2E acceptance (Claude Code, verification only) | P11 rollout | PENDING |
+| [WO-P13](WO-P13-codex-lifecycle-attribution.md) | PRODUCT | Correct Codex lifecycle attribution (observed defect) | P10 finding | PENDING |
+| [WO-P14](WO-P14-activity-blocks.md) | PRODUCT | Activity-based blocks (usability need) | P13 | PENDING |
 
 This table is the only place WO status is kept, and front matter must match it.
 
@@ -65,3 +67,4 @@ This table is the only place WO status is kept, and front matter must match it.
 - **WO-P12** (operational E2E acceptance, verification only) gathers evidence of the Claude Code journey during normal work. WorkFlow Live is fully operationally verified only when P10 and P12 are done.
 - **After P10, maintenance mode:** no feature expansion. Changes only for defects or usability needs shown in everyday use.
 - From here on, changes follow observed defects or demonstrated usability needs.
+- **2026-12-06:** a real Codex session showed a lifecycle defect (shared app-server daemon → wrong agent process) and that unstructured Codex activity is uninformative in practice. These are addressed by WO-P13 and WO-P14, at the user's request.

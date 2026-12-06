@@ -52,4 +52,9 @@ Each criterion is recorded as PASS, FAIL or NOT DEMONSTRATED, with evidence.
 - **No plan tool.** `codex debug prompt-input` lists `exec`, `functions`, the agent/messaging tools, `clock`, `sleep` and `request_user_input`. There is **no `update_plan`**, and `codex features list` has no plan-tool flag. Structured planning is still unavailable, and this is an **integration limitation**. The normalizer keeps its `update_plan` snapshot support in case the tool returns.
 - **Possible `SessionEnd` support.** The binary now contains the hook event name `SessionEnd`, while 0.172 fired only `SessionStart`, `UserPromptSubmit`, `PostToolUse` and `Stop`. Its support is not verified, and no hook is added speculatively; exit reconciliation from the agent process covers lifecycle either way.
 
+## Live-run findings (2026-12-06, session `01a23f9f`, read-only)
+
+- **Shared-daemon attribution (defect → WO-P13).** Codex 0.174 runs hooks inside one shared `codex app-server` daemon started by the first Codex TUI. All 323 events recorded that TUI (running in another project) as the agent process, so exit reconciliation would end the wrong session and never this one.
+- **Agent-declared WO.** At 10:01 Codex ran `wfl wo WO-B1` itself, giving a segment "linked via agent declaration". Codex does not read `CLAUDE.local.md`; the source of this declaration is not yet explained and is recorded as observed, not as a verified route.
+
 ## Results
