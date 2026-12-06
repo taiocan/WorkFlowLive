@@ -57,7 +57,7 @@ Slash-command or extension packaging.
 
 - **Pilot.**
   - `./install.sh` installed the binaries.
-  - `relink` re-pointed EvidenceAtlas's 8 Claude and 5 Codex hooks to `/home/rimo/.local/bin/wfl-hook`. The task-tools setting was kept, and EvidenceAtlas `git status` is clean.
+  - `relink` re-pointed EvidenceAtlas's 8 Claude and 5 Codex hooks to `~/.local/bin/wfl-hook`. The task-tools setting was kept, and EvidenceAtlas `git status` is clean.
   - The hand-started pilot collector (an old binary without `/health`) was stopped. `workflowlive open` started its replacement from `~/.local/bin`, in its own session.
 
 **Security follow-up: collector authentication (review of P7, 2026-11-28).**

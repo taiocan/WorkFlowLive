@@ -14,6 +14,32 @@ pub const CONTRACT_VERSION: u32 = 1;
 pub const MAX_LABEL: usize = 140;
 pub const MAX_TASKS: usize = 200;
 
+/// Observed activity category (WO-P14): a fixed vocabulary, never free text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Category {
+    Explore,
+    Implement,
+    Build,
+    Test,
+    Git,
+    /// Unrecognised or ambiguous: never presented as anything else.
+    Other,
+}
+
+impl Category {
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Explore => "Explore",
+            Category::Implement => "Implement",
+            Category::Build => "Build",
+            Category::Test => "Test",
+            Category::Git => "Git",
+            Category::Other => "Other",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
@@ -96,8 +122,14 @@ pub enum Kind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reports: Vec<PlanStep>,
     },
-    /// Observed tool activity (tool name only).
-    Activity { tool: String },
+    /// Observed tool activity: the tool name and, since WO-P14, a fixed activity category.
+    /// The category is derived in the hook; the command it came from is never transmitted.
+    /// Older events have none.
+    Activity {
+        tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<Category>,
+    },
     /// The agent is blocked on the user: `reason` is "permission" or "question".
     /// (Claude's idle notification is not this — it maps to `Stop`: the turn is over.)
     WaitingInput {
@@ -232,7 +264,7 @@ impl Event {
                 }
                 reports.retain(|r| !r.label.is_empty());
             }
-            Kind::Activity { tool } => {
+            Kind::Activity { tool, .. } => {
                 *tool = clean_label(tool);
             }
             Kind::SessionEnd { reason } => {

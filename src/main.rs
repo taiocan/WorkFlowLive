@@ -825,7 +825,7 @@ fn sim(args: &[String]) {
     for i in 1..=plan.len() {
         let id = i.to_string();
         send(up(&id, None, TaskStatus::InProgress));
-        send(Kind::Activity { tool: "Bash".into() });
+        send(Kind::Activity { tool: "Bash".into(), category: None });
         if i == 2 {
             // The agent discovers extra work: an inserted block.
             send(up("5", Some("Remediate schema migration"), TaskStatus::InProgress));

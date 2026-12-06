@@ -17,7 +17,7 @@ Re-run `./install.sh` after pulling changes. A running collector keeps its old b
 ## Use
 
 ```sh
-wfl-hook install-claude /home/rimo/projects/EvidenceAtlas --enable-task-tools   # enable a project once
+wfl-hook install-claude ~/projects/EvidenceAtlas --enable-task-tools   # enable a project once
 ```
 
 Then, in VS Code: open the project, start or `/resume` a Claude session, and type:
@@ -53,15 +53,15 @@ Then, in VS Code: open the project, start or `/resume` a Claude session, and typ
 - **History survives unregistering.** Unregistering a project keeps its event history, and the history reappears if the project is registered again.
 - **A damaged registry is never overwritten.** Installs refuse, and the collector keeps its last good project list.
 - **Flags add to the registry.** `--project PATH` (repeatable) and `--projects-root PATH` (every child folder with `backlog/` or `maintenance/backlog/`) are monitored in addition to the registered projects.
-- `workflowlive sim --cwd /home/rimo/projects/EvidenceAtlas --wo WO-B1` sends a simulated session (it appears only if that directory is an enabled project).
+- `workflowlive sim --cwd ~/projects/EvidenceAtlas --wo WO-B1` sends a simulated session (it appears only if that directory is an enabled project).
 - `workflowlive scan --project PATH` prints what the backlog scanner sees.
 
 ## Connect Claude Code (project-level)
 
 ```sh
-wfl-hook install-claude /home/rimo/projects/EvidenceAtlas --enable-task-tools    # writes .claude/settings.local.json
-wfl-hook status-claude /home/rimo/projects/EvidenceAtlas
-wfl-hook uninstall-claude /home/rimo/projects/EvidenceAtlas  # removes only our entries
+wfl-hook install-claude ~/projects/EvidenceAtlas --enable-task-tools    # writes .claude/settings.local.json
+wfl-hook status-claude ~/projects/EvidenceAtlas
+wfl-hook uninstall-claude ~/projects/EvidenceAtlas  # removes only our entries
 ```
 
 - Installing also registers the project. Uninstalling unregisters it once neither Claude's nor Codex's hooks remain. Concurrent installs are serialized by a lock, and the registry is replaced atomically.
@@ -73,12 +73,12 @@ wfl-hook uninstall-claude /home/rimo/projects/EvidenceAtlas  # removes only our 
 ## Connect Codex (project-level)
 
 ```sh
-wfl-hook install-codex /home/rimo/projects/EvidenceAtlas     # writes .codex/hooks.json
+wfl-hook install-codex ~/projects/EvidenceAtlas     # writes .codex/hooks.json
 ```
 
 - Codex runs project hooks only after you review them once. Start `codex` in the project and choose "Trust all and continue".
-- Codex 0.172 has no plan tool, so structured blocks come from the optional `wfl progress` convention. See `docs/progress-convention.md`, and `docs/WO-04-codex-investigation.md` for why.
-- Without the convention, a Codex session shows "Unstructured activity".
+- Codex (0.172–0.174) has no plan tool. Its sessions show **observed activity** (WO-P14): each shell call is classified in the hook into one fixed category (Explore, Implement, Build, Test, Git, Other), consecutive calls of one category merge into a block, and the latest eight blocks per segment are shown. These are observations, not planned tasks: they never show ✓ or progress, and only the latest block is marked current while activity continues. The optional `wfl progress` convention still gives structured blocks; see `docs/progress-convention.md` and `docs/WO-04-codex-investigation.md`.
+- Codex hooks run inside a shared `codex app-server`, so no process identifies one Codex session. A Codex session ends on its `SessionEnd` hook; without one, long silence shows as unknown (WO-P13).
 
 To link a session to a work order, start the agent with `WFL_WORK_ORDER=WO-B1 claude`, or `BASELINE/WO-B1` if the ID is ambiguous. The link is resolved in this order:
 
@@ -97,11 +97,12 @@ A conflicting ID is flagged, and the existing link is never switched silently.
 | Reported in progress / complete | The agent said so through its task tool. This is not verification or acceptance. |
 | Turn ended · waiting for you | `Stop` was received. The session is **not** finished. |
 | Waiting for input | A permission or notification prompt was received. |
-| No recent events / Disconnected | Silence. Shown as unknown, never as failed. Active blocks become dashed. |
+| No recent events / Unknown | Silence (unknown after 30 min). Shown as unknown, never as failed. Active blocks become dashed. |
 | Session ended · agent process exited | No `SessionEnd` arrived, but the recorded agent process (pid + start time) is gone. Tasks keep their last reported status; any still in progress become *unknown*. |
 | Reported blocked | The agent reported the step as blocked via `wfl progress`. |
 | Backlog: … | The status quoted verbatim from the initiative README, which is authoritative. A disagreeing WO file shows a ⚠. |
-| Unstructured activity | The session reported no plan, so no blocks are invented. |
+| Observed activity | No plan was reported; the blocks are categories of observed tool calls (fixed vocabulary, ambiguous = Other), never tasks or progress. |
+| Unstructured activity | No plan and no categorised activity, so no blocks are invented. |
 
 Initiatives are shown only while at least one WO is not terminal (`DONE`, `ACCEPTED`, `CLOSED`, `SUPERSEDED`, `CANCELLED`, `WITHDRAWN`). `_archive` is never scanned.
 
@@ -115,8 +116,8 @@ Data lives in `~/.local/share/workflowlive/` (override with `WFL_DATA_DIR`). The
 |---|---|
 | Event, session and task ids; timestamps; provider | Prompts and assistant messages |
 | Working directory and `WFL_WORK_ORDER` value | Task **descriptions** (Claude sends them; dropped in the hook) |
-| Task **subjects**/step labels (cleaned, ≤140 chars, ≤200 per session) | Shell commands, tool inputs and outputs |
-| Tool name (e.g. `Bash`) for activity | Transcripts and reasoning |
+| Task **subjects**/step labels (cleaned, ≤140 chars, ≤200 per session) | Shell commands, tool inputs and outputs (a command is classified in memory, then discarded) |
+| Tool name (e.g. `Bash`) and activity category for activity | Transcripts and reasoning |
 | Agent process id + start time | `wfl progress` command text (only the parsed labels and statuses) |
 | The same sanitized events in `spool.jsonl` until drained; loss counters with session ids | Anything else in the spool: it holds only contract events |
 

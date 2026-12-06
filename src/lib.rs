@@ -1,6 +1,7 @@
 //! WorkFlow Live — passive, local observability for agent work-order execution.
 //! One-way: nothing here sends instructions to agents or writes to governed CodeOS artifacts.
 
+pub mod activity;
 pub mod backlog;
 pub mod client;
 pub mod config;

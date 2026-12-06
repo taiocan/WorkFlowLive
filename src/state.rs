@@ -9,7 +9,7 @@
 //! * No progress is inferred: task status is only ever what the agent reported.
 
 use crate::backlog::{find_wo_ids, WoKey};
-use crate::event::{Event, Kind, Provider, TaskStatus};
+use crate::event::{Category, Event, Kind, Provider, TaskStatus};
 use crate::progress::step_id;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -142,6 +142,24 @@ pub struct Session {
     /// The first segment's correction is `manual` / `ts_manual`.
     #[serde(default)]
     pub manual_seg: BTreeMap<u64, (u64, Option<String>)>,
+    /// Observed activity (WO-P14): consecutive tool calls of one category merged into runs,
+    /// oldest first, at most `MAX_ACTIVITY_RUNS`.
+    #[serde(default)]
+    pub activity: VecDeque<ActivityRun>,
+    /// Runs dropped from the front by that bound.
+    #[serde(default)]
+    pub activity_dropped: u64,
+}
+
+/// Bound on observed-activity runs kept per session (the view shows the latest 8 per segment).
+pub const MAX_ACTIVITY_RUNS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActivityRun {
+    pub category: Category,
+    pub first_ts: u64,
+    pub last_ts: u64,
+    pub count: u32,
 }
 
 /// One execution segment of a session (WO-P11): from `start` (0 = session start) until the next
@@ -181,7 +199,36 @@ impl Session {
             ts_active_link: 0,
             declarations: Vec::new(),
             manual_seg: BTreeMap::new(),
+            activity: VecDeque::new(),
+            activity_dropped: 0,
         }
+    }
+
+    /// Record one observed activity. It extends the last run when the category is the same and
+    /// no declaration (segment boundary) lies between them; otherwise it starts a new run.
+    /// An event older than the last run is not placed (delivery is in order in practice).
+    fn observe(&mut self, category: Category, ts: u64) {
+        if let Some(last) = self.activity.back_mut() {
+            if ts < last.last_ts {
+                return;
+            }
+            let boundary = self.declarations.iter().any(|(d, _)| *d > last.last_ts && *d <= ts);
+            if last.category == category && !boundary {
+                last.last_ts = ts;
+                last.count = last.count.saturating_add(1);
+                return;
+            }
+        }
+        self.activity.push_back(ActivityRun { category, first_ts: ts, last_ts: ts, count: 1 });
+        while self.activity.len() > MAX_ACTIVITY_RUNS {
+            self.activity.pop_front();
+            self.activity_dropped += 1;
+        }
+    }
+
+    /// Observed-activity runs that started within `seg`.
+    pub fn activity_in<'a>(&'a self, seg: &'a Segment) -> impl Iterator<Item = &'a ActivityRun> + 'a {
+        self.activity.iter().filter(move |r| r.first_ts >= seg.start && seg.end.is_none_or(|e| r.first_ts < e))
     }
 
     pub fn key(&self) -> String {
@@ -395,10 +442,13 @@ impl State {
         match &e.kind {
             Kind::SessionStart => s.signal(ts, LastSignal::Started),
             Kind::PromptSubmit => s.signal(ts, LastSignal::Working),
-            Kind::Activity { tool } => {
+            Kind::Activity { tool, category } => {
                 s.signal(ts, LastSignal::Working);
                 if ts >= s.ts_signal {
                     s.last_tool = Some(tool.clone());
+                }
+                if let Some(c) = category {
+                    s.observe(*c, ts);
                 }
             }
             Kind::WaitingInput { reason } => {
@@ -902,13 +952,13 @@ mod tests {
         let shared = Some((6331, 17249));
         let mut st = State::default();
         st.apply(&codex("a1", "A", 10, shared, Kind::SessionStart));
-        st.apply(&codex("a2", "A", 20, shared, Kind::Activity { tool: "Bash".into() }));
+        st.apply(&codex("a2", "A", 20, shared, Kind::Activity { tool: "Bash".into(), category: None }));
         st.apply(&codex("b1", "B", 15, None, Kind::SessionStart));
         assert_eq!(st.exited_agents(|_, _| false).len(), 1, "before: A is tied to the shared process");
         st.apply(&codex("a3", "A", 30, None, Kind::Stop));
         assert!(st.exited_agents(|_, _| false).is_empty(), "the newer pid-less event retires the stale process");
         // A late, older event carrying the stale pid does not bring it back.
-        st.apply(&codex("a0", "A", 5, shared, Kind::Activity { tool: "Bash".into() }));
+        st.apply(&codex("a0", "A", 5, shared, Kind::Activity { tool: "Bash".into(), category: None }));
         assert!(st.exited_agents(|_, _| false).is_empty());
         assert!(st.sessions.values().all(|s| s.ended.is_none()));
     }
@@ -931,6 +981,66 @@ mod tests {
         st.apply(&e);
         st.apply(&ev("b", 2, Kind::Stop));
         assert_eq!(sess(&st).agent, Some((42, 7)));
+    }
+
+    fn act(id: &str, ts: u64, c: Option<Category>) -> Event {
+        ev(id, ts, Kind::Activity { tool: "Bash".into(), category: c })
+    }
+    fn runs(st: &State) -> Vec<(Category, u32)> {
+        sess(st).activity.iter().map(|r| (r.category, r.count)).collect()
+    }
+
+    #[test]
+    fn consecutive_activity_of_one_category_is_merged() {
+        use Category::*;
+        let mut st = State::default();
+        for (i, c) in [Explore, Explore, Implement, Implement, Implement, Test, Explore].into_iter().enumerate() {
+            st.apply(&act(&format!("a{i}"), 10 + i as u64, Some(c)));
+        }
+        st.apply(&ev("stop", 30, Kind::Stop));
+        st.apply(&act("a9", 31, Some(Explore)));
+        assert_eq!(runs(&st), [(Explore, 2), (Implement, 3), (Test, 1), (Explore, 2)], "a turn end does not split a run");
+        st.apply(&act("old", 5, Some(Git)));
+        assert_eq!(runs(&st).len(), 4, "an event older than the last run is not placed");
+    }
+
+    #[test]
+    fn legacy_activity_without_category_adds_no_run() {
+        let mut st = State::default();
+        st.apply(&act("a", 1, None));
+        assert!(sess(&st).activity.is_empty());
+        assert_eq!(sess(&st).last_tool.as_deref(), Some("Bash"));
+    }
+
+    #[test]
+    fn a_declaration_splits_a_run_and_runs_are_bounded() {
+        use Category::*;
+        let mut st = State::default();
+        st.apply(&act("a1", 10, Some(Explore)));
+        st.apply(&ev("d", 15, Kind::DeclareWo { wo: Some("WO-B1".into()) }));
+        st.apply(&act("a2", 20, Some(Explore)));
+        assert_eq!(runs(&st), [(Explore, 1), (Explore, 1)]);
+        let segs = sess(&st).segments();
+        assert_eq!(sess(&st).activity_in(&segs[0]).count(), 1);
+        assert_eq!(sess(&st).activity_in(&segs[1]).count(), 1);
+        for i in 0..200u64 {
+            st.apply(&act(&format!("b{i}"), 100 + i, Some(if i % 2 == 0 { Test } else { Git })));
+        }
+        assert_eq!(sess(&st).activity.len(), MAX_ACTIVITY_RUNS);
+        assert_eq!(sess(&st).activity_dropped, 202 - MAX_ACTIVITY_RUNS as u64);
+    }
+
+    #[test]
+    fn state_saved_before_activity_runs_still_loads() {
+        let mut st = State::default();
+        st.apply(&ev("a", 1, Kind::SessionStart));
+        let mut v = serde_json::to_value(&st).unwrap();
+        for s in v["sessions"].as_object_mut().unwrap().values_mut() {
+            s.as_object_mut().unwrap().remove("activity");
+            s.as_object_mut().unwrap().remove("activity_dropped");
+        }
+        let back: State = serde_json::from_value(v).unwrap();
+        assert!(back.sessions["claude:s1"].activity.is_empty());
     }
 
     struct Idx(Vec<WoKey>);

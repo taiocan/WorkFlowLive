@@ -124,7 +124,9 @@ pub fn normalize(provider: Provider, raw: &Value, wo_env: Option<String>, ts_us:
             if hook == "PreToolUse" {
                 return None; // one activity event per tool call is enough
             }
-            Kind::Activity { tool: clean_label(t) }
+            // WO-P14: only the category leaves the hook; the command is not kept.
+            let category = crate::activity::classify(t, s(input, "command"));
+            Kind::Activity { tool: clean_label(t), category: Some(category) }
         }
         _ => return None,
     };
@@ -163,6 +165,7 @@ pub fn normalize(provider: Provider, raw: &Value, wo_env: Option<String>, ts_us:
 mod tests {
     use super::*;
     use serde_json::json;
+    use crate::event::Category;
 
     fn n(raw: Value) -> Option<Event> {
         normalize(Provider::Claude, &raw, None, 1)
@@ -229,7 +232,8 @@ mod tests {
         // Any other command is only activity (tool name), never its text.
         let raw = json!({"session_id":"01a2","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"cat secret.txt"}});
         let e = normalize(Provider::Codex, &raw, None, 9).unwrap();
-        assert_eq!(e.kind, Kind::Activity { tool: "Bash".into() });
+        assert_eq!(e.kind, Kind::Activity { tool: "Bash".into(), category: Some(Category::Explore) });
+        assert!(!serde_json::to_string(&e).unwrap().contains("secret"), "only the category leaves the hook");
     }
 
     #[test]
@@ -257,7 +261,7 @@ mod tests {
         assert_eq!(e.kind, Kind::PromptSubmit);
         assert!(!serde_json::to_string(&e).unwrap().contains("private"));
         let e = n(json!({"session_id":"s","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"rm -rf secret"}})).unwrap();
-        assert_eq!(e.kind, Kind::Activity { tool: "Bash".into() });
+        assert_eq!(e.kind, Kind::Activity { tool: "Bash".into(), category: Some(Category::Implement) });
         assert!(!serde_json::to_string(&e).unwrap().contains("secret"));
         assert!(n(json!({"session_id":"s","hook_event_name":"PreToolUse","tool_name":"Bash"})).is_none());
         assert!(n(json!({"hook_event_name":"Stop"})).is_none(), "no session id → ignored");

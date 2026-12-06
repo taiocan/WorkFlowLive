@@ -72,7 +72,27 @@ function sessionMeta(s, withUnassign) {
   return m;
 }
 
+// WO-P14: without a plan, what the hook observed — categories of tool calls, never planned
+// tasks. No ✓, no status: only the latest block is marked current, while activity supports it.
+function observed(s) {
+  const wrap = el('div');
+  const last = s.activity[s.activity.length - 1];
+  wrap.append(el('div', 'source', 'Observed activity — no plan reported · last: ' + last.label + ' · ' + ago(last.last_us)
+    + (s.activity_earlier ? ' · ' + s.activity_earlier + ' earlier not shown' : '')));
+  const t = el('div', 'track');
+  s.activity.forEach((a, i) => {
+    if (i) t.append(el('div', 'connector'));
+    const step = el('div', 'step obs ' + a.state);
+    step.title = (a.state === 'current' ? 'Current activity' : 'Observed activity') + ', ' + hhmm(a.since_us) + '–' + hhmm(a.last_us);
+    step.append(el('div', 'label', a.label));
+    t.append(step);
+  });
+  wrap.append(t);
+  return wrap;
+}
+
 function track(s) {
+  if (!s.blocks.length && s.activity && s.activity.length) return observed(s);
   if (!s.blocks.length) {
     return el('div', 'unstructured', 'Unstructured activity — no plan reported' + (s.last_tool ? ' · last tool: ' + s.last_tool : ''));
   }
