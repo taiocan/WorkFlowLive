@@ -1,7 +1,7 @@
 ---
 artifact_type: work_order
 id: WO-P14
-status: DEPLOYED
+status: REOPENED
 actionable: true
 ---
 
@@ -91,3 +91,10 @@ The rendered EvidenceAtlas, WorkFlowLive and Codeos pages were reviewed against 
 3. **Codex: Other dominates** (see above). `write_stdin` polls create Other blocks between real commands, so the row alternates Explore / Other.
 4. **Blocks carry no weight or time.** One call and fifty calls render identically; times are only in a tooltip. Even correct categories say little about the course of the work.
 5. Claude plan rendering on the Codeos and EvidenceAtlas pages is unchanged (as intended).
+
+### Reopened (2026-12-06): objective unmet
+
+- **Charter conflict.** `charter.md` §4: the workflow "must reflect the actual work-order execution plan rather than classify individual programming commands", and "if no structured plan is available, show an unstructured activity state". Observed-activity *blocks* contradicted the charter. The essential questions are the charter's: what is the agent working on; which parts of the WO are complete; what remains.
+- **Correction to the cause analysis above.** Matching timestamps in the Codex log against production events showed that `write_stdin` polls mostly fire **no** hook event. The live "Other" comes from real commands a generic vocabulary cannot name (`python3`, CodeOS tools, mixed commands), not from polling. The 130 polls counted earlier were in the Codex log, not in hook events.
+- **Native signals found:** both agents' `Stop` hook carries `last_assistant_message` (the agent's own turn summary). Codex `apply_patch` is a separate tool our `Bash` matcher misses. Claude Read/Edit/Write are invisible only because of the matcher. Codex exposes no plan or goal to hooks.
+- **Next:** a rendered concept separating specified WO scope, agent-reported progress and observed technical activity, approved by the user before production code. The failure evidence above is kept.
