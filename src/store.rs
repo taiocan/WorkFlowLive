@@ -117,6 +117,7 @@ mod tests {
             wo_env: None,
             agent_pid: None,
             agent_start: None,
+            agent_checked: false,
             kind: Kind::TaskUpsert { task_id: i.to_string(), subject: Some(format!("t{i}")), status: None },
         }
     }

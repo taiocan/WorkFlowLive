@@ -236,6 +236,10 @@ async fn serve(args: &[String]) -> std::io::Result<()> {
         )));
     }
     let (mut state, rep) = Store::replay(&dir);
+    let cleared = state.clear_unchecked_codex_agents();
+    if !cleared.is_empty() {
+        eprintln!("workflowlive: cleared {} Codex agent process association(s) recorded before WO-P13 (history kept): {}", cleared.len(), cleared.join(", "));
+    }
     let log_max = std::env::var("WFL_LOG_MAX_BYTES").ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v.max(4096)).unwrap_or(LOG_MAX_BYTES);
     let store = Store::open(&dir, log_max)?;
     let projects = sources.scan().unwrap_or_else(|e| {
@@ -476,6 +480,7 @@ fn reconcile_exited(app: &App) {
             wo_env: None,
             agent_pid: None,
             agent_start: None,
+            agent_checked: false,
             kind: Kind::SessionEnd { reason: Some("agent process exited; no SessionEnd received".into()) },
         };
         let _ = ingest(app, e);
@@ -762,6 +767,7 @@ async fn post_assign(Ax(app): Ax<Shared>, h: HeaderMap, body: Bytes) -> Response
         wo_env: None,
         agent_pid: None,
         agent_start: None,
+        agent_checked: false,
         kind: Kind::Assign { wo: req.wo, segment: req.segment.filter(|g| *g != 0) },
     };
     match ingest(&app, e) {
@@ -805,6 +811,7 @@ fn sim(args: &[String]) {
             wo_env: wo.clone(),
             agent_pid: None,
             agent_start: None,
+            agent_checked: false,
             kind,
         };
         let code = client::post_json(port, "/events", &token, &serde_json::to_vec(&e).unwrap(), Duration::from_millis(500));

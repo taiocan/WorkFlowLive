@@ -555,6 +555,7 @@ mod tests {
             wo_env: wo_env.map(Into::into),
             agent_pid: None,
             agent_start: None,
+            agent_checked: false,
             kind: Kind::SessionStart,
         }
     }

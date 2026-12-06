@@ -64,6 +64,7 @@ fn observe(provider: Provider) {
             event.agent_pid = Some(pid);
             event.agent_start = Some(start);
         }
+        event.agent_checked = true; // this hook stops at shared hosts (WO-P13)
         let Ok(body) = serde_json::to_vec(&event) else { return };
         let dir = config::data_dir();
         let registered = || event.cwd.as_deref().is_some_and(|c| is_registered(&dir, c));

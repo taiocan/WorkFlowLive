@@ -179,6 +179,11 @@ pub struct Event {
     /// That process's start time (clock ticks since boot), so a reused PID is never mistaken for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_start: Option<u64>,
+    /// Set by hooks that stop at a shared host (WO-P13), so a recorded agent process is the
+    /// session's own. Codex agent processes from hooks without it are not trusted: older hooks
+    /// walked past the shared app-server and recorded whichever TUI had started it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_checked: bool,
     #[serde(flatten)]
     pub kind: Kind,
 }
@@ -308,6 +313,7 @@ mod tests {
             wo_env: None,
             agent_pid: None,
             agent_start: None,
+            agent_checked: false,
             kind: Kind::TaskUpsert { task_id: "1".into(), subject: Some("A".into()), status: None },
         };
         let s = serde_json::to_string(&e).unwrap();

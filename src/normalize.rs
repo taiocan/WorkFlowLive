@@ -155,6 +155,7 @@ pub fn normalize(provider: Provider, raw: &Value, wo_env: Option<String>, ts_us:
         wo_env: wo_env.filter(|w| !w.trim().is_empty()),
         agent_pid: None,
         agent_start: None,
+        agent_checked: false,
         kind,
     }
     .sanitize()

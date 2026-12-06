@@ -280,6 +280,7 @@ mod tests {
             wo_env: None,
             agent_pid: None,
             agent_start: None,
+            agent_checked: false,
             kind: Kind::Stop,
         }
     }

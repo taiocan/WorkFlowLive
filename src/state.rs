@@ -128,6 +128,10 @@ pub struct Session {
     pub agent: Option<(u32, u64)>,
     #[serde(default)]
     pub ts_agent: u64,
+    /// The Codex agent process (if any) was set under the WO-P13 rule. False in sessions
+    /// loaded from a checkpoint written before it: their Codex process is cleared at startup.
+    #[serde(default)]
+    pub agent_checked: bool,
     /// Why the agent is waiting on the user ("permission" | "question"), if it said.
     #[serde(default)]
     pub waiting_reason: Option<String>,
@@ -195,6 +199,7 @@ impl Session {
             ended: None,
             agent: None,
             ts_agent: 0,
+            agent_checked: false,
             waiting_reason: None,
             ts_active_link: 0,
             declarations: Vec::new(),
@@ -421,8 +426,10 @@ impl State {
                 // identifies the session. The newest hook event decides, and one without an
                 // agent clears it, retiring a process recorded from the shared host earlier.
                 // (Reconciliation's own end event is not a hook event.)
+                // A process from a hook that did not check for a shared host is not trusted.
                 if ts >= s.ts_agent && !e.event_id.starts_with("reconcile:") {
-                    s.agent = agent;
+                    s.agent = agent.filter(|_| e.agent_checked);
+                    s.agent_checked = true;
                     s.ts_agent = ts;
                 }
             } else if let Some(a) = agent {
@@ -642,6 +649,21 @@ impl State {
         self.evicted_unassigned.get(repo).copied().unwrap_or(0)
     }
 
+    /// WO-P13 remediation, at startup: a Codex agent process recorded before the WO-P13 rule
+    /// (checkpointed by an older collector) came from a hook that walked past the shared
+    /// app-server, so it is demonstrably not the session's own. Clear it, so it can never end
+    /// the session; the session's history is untouched. Returns the cleared session keys.
+    pub fn clear_unchecked_codex_agents(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        for s in self.sessions.values_mut().filter(|s| s.provider == Provider::Codex && !s.agent_checked) {
+            if s.agent.take().is_some() {
+                out.push(s.key());
+            }
+            s.agent_checked = true;
+        }
+        out
+    }
+
     /// Sessions whose recorded agent process no longer exists although no `SessionEnd` arrived.
     /// Returns (provider, session_id, pid, start). Sessions without a known process are left alone.
     pub fn exited_agents(&self, alive: impl Fn(u32, u64) -> bool) -> Vec<(Provider, String, u32, u64)> {
@@ -818,6 +840,7 @@ mod tests {
             wo_env: None,
             agent_pid: None,
             agent_start: None,
+            agent_checked: false,
             kind,
         }
     }
@@ -942,6 +965,7 @@ mod tests {
         e.session_id = sid.into();
         e.agent_pid = pid.map(|p| p.0);
         e.agent_start = pid.map(|p| p.1);
+        e.agent_checked = true;
         e
     }
 
@@ -961,6 +985,41 @@ mod tests {
         st.apply(&codex("a0", "A", 5, shared, Kind::Activity { tool: "Bash".into(), category: None }));
         assert!(st.exited_agents(|_, _| false).is_empty());
         assert!(st.sessions.values().all(|s| s.ended.is_none()));
+    }
+
+    #[test]
+    fn a_codex_process_from_an_unchecked_hook_is_never_trusted() {
+        // Pre-WO-P13 hook: walked past the shared app-server and recorded its starter.
+        let mut old = codex("o1", "A", 10, Some((6331, 17249)), Kind::SessionStart);
+        old.agent_checked = false;
+        let mut st = State::default();
+        st.apply(&old);
+        assert_eq!(st.sessions["codex:A"].agent, None);
+        assert!(st.exited_agents(|_, _| false).is_empty(), "replaying old events can never end the session");
+    }
+
+    #[test]
+    fn startup_clears_codex_processes_checkpointed_before_the_rule() {
+        let mut st = State::default();
+        st.apply(&codex("a1", "A", 10, Some((6331, 17249)), Kind::SessionStart));
+        st.apply(&codex("a2", "A", 20, None, Kind::Activity { tool: "Bash".into(), category: None }));
+        let mut claude = ev("c1", 10, Kind::SessionStart);
+        claude.agent_pid = Some(42);
+        claude.agent_start = Some(7);
+        st.apply(&claude);
+        // A checkpoint written by an older collector: Codex process set, no WO-P13 flag.
+        let mut v = serde_json::to_value(&st).unwrap();
+        for s in v["sessions"].as_object_mut().unwrap().values_mut() {
+            s.as_object_mut().unwrap().remove("agent_checked");
+        }
+        v["sessions"]["codex:A"]["agent"] = serde_json::json!([6331, 17249]);
+        let mut loaded: State = serde_json::from_value(v).unwrap();
+        let events = loaded.sessions["codex:A"].clone();
+        assert_eq!(loaded.clear_unchecked_codex_agents(), ["codex:A"]);
+        assert_eq!(loaded.sessions["codex:A"].agent, None);
+        assert_eq!(loaded.sessions["codex:A"].last_ts, events.last_ts, "history is preserved");
+        assert_eq!(loaded.sessions["claude:s1"].agent, Some((42, 7)), "Claude is untouched");
+        assert!(loaded.clear_unchecked_codex_agents().is_empty(), "one-time");
     }
 
     #[test]
