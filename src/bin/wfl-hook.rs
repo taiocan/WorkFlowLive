@@ -195,7 +195,7 @@ const CLAUDE: Agent = Agent {
     note: "",
 };
 
-/// Codex 0.172 has no plan tool, so PostToolUse on shell commands is needed to observe the
+/// Codex (0.172–0.174) has no plan tool, so PostToolUse on shell commands is needed to observe the
 /// `wfl progress` convention (and gives activity/liveness). Only the tool name is kept for other commands.
 const CODEX: Agent = Agent {
     name: "codex",
@@ -206,6 +206,9 @@ const CODEX: Agent = Agent {
         ("PostToolUse", Some("Bash")),
         ("PermissionRequest", None),
         ("Stop", None),
+        // Codex 0.173+ embeds a `session-end.command.input` hook schema (WO-P13): the only
+        // per-session end signal, since hooks run under a shared app-server.
+        ("SessionEnd", None),
     ],
     extra: || json!({}),
     note: "\nCodex runs project hooks only after you trust them: start `codex` in this project once and choose \"Trust all and continue\" when it says the hooks need review.",

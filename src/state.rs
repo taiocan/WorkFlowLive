@@ -368,9 +368,19 @@ impl State {
             if e.wo_env.is_some() && s.wo_env.is_none() {
                 s.wo_env = e.wo_env.clone();
             }
-            if let (Some(pid), Some(start)) = (e.agent_pid, e.agent_start) {
+            let agent = e.agent_pid.zip(e.agent_start);
+            if e.provider == Provider::Codex {
+                // WO-P13: Codex hooks may run under a shared app-server, where no process
+                // identifies the session. The newest hook event decides, and one without an
+                // agent clears it, retiring a process recorded from the shared host earlier.
+                // (Reconciliation's own end event is not a hook event.)
+                if ts >= s.ts_agent && !e.event_id.starts_with("reconcile:") {
+                    s.agent = agent;
+                    s.ts_agent = ts;
+                }
+            } else if let Some(a) = agent {
                 if ts >= s.ts_agent {
-                    s.agent = Some((pid, start));
+                    s.agent = Some(a);
                     s.ts_agent = ts;
                 }
             }
@@ -874,6 +884,53 @@ mod tests {
         assert_eq!(gone.len(), 1, "a session without a known process is never reconciled");
         assert_eq!(gone[0].1, "s1");
         assert!(st.exited_agents(|p, s| p == 42 && s == 7).is_empty());
+    }
+
+    fn codex(id: &str, sid: &str, ts: u64, pid: Option<(u32, u64)>, kind: Kind) -> Event {
+        let mut e = ev(id, ts, kind);
+        e.provider = Provider::Codex;
+        e.session_id = sid.into();
+        e.agent_pid = pid.map(|p| p.0);
+        e.agent_start = pid.map(|p| p.1);
+        e
+    }
+
+    #[test]
+    fn closing_one_codex_cannot_end_another_codex_session() {
+        // WO-P13: session A was recorded with the pid of an unrelated Codex TUI (the one that
+        // started the shared app-server); after the fix its hooks send no pid.
+        let shared = Some((6331, 17249));
+        let mut st = State::default();
+        st.apply(&codex("a1", "A", 10, shared, Kind::SessionStart));
+        st.apply(&codex("a2", "A", 20, shared, Kind::Activity { tool: "Bash".into() }));
+        st.apply(&codex("b1", "B", 15, None, Kind::SessionStart));
+        assert_eq!(st.exited_agents(|_, _| false).len(), 1, "before: A is tied to the shared process");
+        st.apply(&codex("a3", "A", 30, None, Kind::Stop));
+        assert!(st.exited_agents(|_, _| false).is_empty(), "the newer pid-less event retires the stale process");
+        // A late, older event carrying the stale pid does not bring it back.
+        st.apply(&codex("a0", "A", 5, shared, Kind::Activity { tool: "Bash".into() }));
+        assert!(st.exited_agents(|_, _| false).is_empty());
+        assert!(st.sessions.values().all(|s| s.ended.is_none()));
+    }
+
+    #[test]
+    fn a_reconcile_end_does_not_change_the_recorded_codex_process() {
+        let mut st = State::default();
+        st.apply(&codex("a1", "A", 10, Some((7000, 42)), Kind::SessionStart));
+        st.apply(&codex("reconcile:codex:A:7000-42", "A", 20, None, Kind::SessionEnd { reason: Some("x".into()) }));
+        assert_eq!(st.sessions["codex:A"].agent, Some((7000, 42)));
+        assert!(st.sessions["codex:A"].ended.is_some());
+    }
+
+    #[test]
+    fn a_claude_event_without_a_pid_keeps_the_known_process() {
+        let mut st = State::default();
+        let mut e = ev("a", 1, Kind::SessionStart);
+        e.agent_pid = Some(42);
+        e.agent_start = Some(7);
+        st.apply(&e);
+        st.apply(&ev("b", 2, Kind::Stop));
+        assert_eq!(sess(&st).agent, Some((42, 7)));
     }
 
     struct Idx(Vec<WoKey>);

@@ -30,7 +30,7 @@ const LIVENESS = {
   waiting_user: ['Turn ended · waiting for you', 'wait'],
   waiting_input: ['Waiting for input', 'wait'],
   quiet: ['No recent events', ''],
-  disconnected: ['Disconnected · state unknown', ''],
+  disconnected: ['Unknown · no events for 30 min', ''],
   ended: ['Session ended', ''],
 };
 const PROVIDER = { claude: 'Claude Code', codex: 'Codex', sim: 'Simulator' };
