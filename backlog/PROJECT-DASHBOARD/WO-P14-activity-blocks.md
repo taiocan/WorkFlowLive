@@ -52,3 +52,11 @@ The hook classifies each observed tool call into one of six fixed categories and
 Shell-command semantic interpretation beyond the fixed vocabulary, project-specific rules, inferred plans, percentages, command history or feeds, new panels, architecture mapping.
 
 ## Results
+
+Status: implemented and deployed; **not yet operationally demonstrated**.
+
+- **Implemented (`c037d18`):** `src/activity.rs` classifier; optional `category` on activity events; bounded runs in the collector (64 per session, dropped counted); view `plan_source`/`activity`/`activity_earlier`; UI observed blocks with no status, current only while working. Claude's hook matcher is unchanged.
+- **Tests:** classifier table (including compound, heredoc and ambiguous commands), merge/bounds/legacy state, per-segment view and the latest-8 rule, plan precedence, and a real-binary Codex test whose privacy check finds no command, prompt or output text in `events.jsonl` or `state.json`; hook time within limits.
+- **Deployment (2026-12-06 18:41):** rollback checkpoint `~/.local/share/workflowlive-rollback-20261206-184119` (binaries, data, hook files, SHA256SUMS). Compatibility check: old and new collectors on separate copies of production data (own data dirs and ports, auto-start off) gave identical state and retention views for all three projects, apart from the new fields. Installed hashes match the build: workflowlive `bc7bae05…`, wfl-hook `e5368bdc…`, wfl `f479a678…` (unchanged). After the collector restart, production views matched the pre-restart snapshot.
+- **Live check:** production events now carry a category and no command text. Sessions recorded before deployment have no categories and keep their previous display.
+- **Pending (legitimate use):** acceptance 1 in the next real Codex session in EvidenceAtlas, with the user's observation of the page.
