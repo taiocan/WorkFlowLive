@@ -68,3 +68,8 @@ This table is the only place WO status is kept, and front matter must match it.
 - **After P10, maintenance mode:** no feature expansion. Changes only for defects or usability needs shown in everyday use.
 - From here on, changes follow observed defects or demonstrated usability needs.
 - **2026-12-06:** a real Codex session showed a lifecycle defect (shared app-server daemon → wrong agent process) and that unstructured Codex activity is uninformative in practice. These are addressed by WO-P13 and WO-P14, at the user's request.
+- **Deployment of P13/P14 accepted (2026-12-06). Maintenance mode continues:** no further features, artificial test sessions or soak tests. Operational verification is completed through P10, P12, P13 and P14 during ordinary development, against three outcomes:
+  - **Correctness:** independent Codex sessions do not affect each other's lifecycle status.
+  - **Informativeness:** activity blocks give meaningful insight into ongoing work, not merely that something is happening. Correct classification and rendering alone do not demonstrate this; the user's judgement does.
+  - **Non-interference:** neither agent needs extra instructions, permissions or manual actions solely for the dashboard.
+- The Architecture Observability proposal stays separate, pending the corresponding CodeOS architecture definition.
