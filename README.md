@@ -77,7 +77,7 @@ wfl-hook install-codex ~/projects/EvidenceAtlas     # writes .codex/hooks.json
 ```
 
 - Codex runs project hooks only after you review them once. Start `codex` in the project and choose "Trust all and continue".
-- Codex (0.172–0.174) has no plan tool. Its sessions show **observed activity** (WO-P14): each shell call is classified in the hook into one fixed category (Explore, Implement, Build, Test, Git, Other), consecutive calls of one category merge into a block, and the latest eight blocks per segment are shown. These are observations, not planned tasks: they never show ✓ or progress, and only the latest block is marked current while activity continues. The optional `wfl progress` convention still gives structured blocks; see `docs/progress-convention.md` and `docs/WO-04-codex-investigation.md`.
+- Codex (0.172–0.174) has no plan tool, so Codex sessions show no blocks. What they do show (WO-P14): the agent's own end-of-turn summary, and one line of observed counts (turns, reads/searches, edits, builds, test/check runs, git and other commands). The optional `wfl progress` convention still gives structured blocks; see `docs/progress-convention.md` and `docs/WO-04-codex-investigation.md`.
 - Codex hooks run inside a shared `codex app-server`, so no process identifies one Codex session. A Codex session ends on its `SessionEnd` hook; without one, long silence shows as unknown (WO-P13).
 
 To link a session to a work order, start the agent with `WFL_WORK_ORDER=WO-B1 claude`, or `BASELINE/WO-B1` if the ID is ambiguous. The link is resolved in this order:
@@ -101,8 +101,10 @@ A conflicting ID is flagged, and the existing link is never switched silently.
 | Session ended · agent process exited | No `SessionEnd` arrived, but the recorded agent process (pid + start time) is gone. Tasks keep their last reported status; any still in progress become *unknown*. |
 | Reported blocked | The agent reported the step as blocked via `wfl progress`. |
 | Backlog: … | The status quoted verbatim from the initiative README, which is authoritative. A disagreeing WO file shows a ⚠. |
-| Observed activity | No plan was reported; the blocks are categories of observed tool calls (fixed vocabulary, ambiguous = Other), never tasks or progress. |
-| Unstructured activity | No plan and no categorised activity, so no blocks are invented. |
+| Work order scope | The deliverable and acceptance criteria quoted from the WO file. Never tracked or ticked off. |
+| Agent · end of turn "…" | The agent's own closing message for its last turn, first paragraph, shortened. Its claim, not verified. |
+| Observed · counts | Tool calls counted per kind (fixed vocabulary; unrecognised = other commands). Activity, not progress. |
+| Unstructured activity | No plan, no summary and no counted activity, so nothing is invented. |
 
 Initiatives are shown only while at least one WO is not terminal (`DONE`, `ACCEPTED`, `CLOSED`, `SUPERSEDED`, `CANCELLED`, `WITHDRAWN`). `_archive` is never scanned.
 
@@ -114,10 +116,11 @@ Data lives in `~/.local/share/workflowlive/` (override with `WFL_DATA_DIR`). The
 
 | Kept | Never kept |
 |---|---|
-| Event, session and task ids; timestamps; provider | Prompts and assistant messages |
+| Event, session and task ids; timestamps; provider | Prompts, and assistant messages beyond the turn summary |
 | Working directory and `WFL_WORK_ORDER` value | Task **descriptions** (Claude sends them; dropped in the hook) |
 | Task **subjects**/step labels (cleaned, ≤140 chars, ≤200 per session) | Shell commands, tool inputs and outputs (a command is classified in memory, then discarded) |
 | Tool name (e.g. `Bash`) and activity category for activity | Transcripts and reasoning |
+| The agent's turn summary: first paragraph of its closing message, ≤139 chars (WO-P14) | File paths, file contents and patches from file tools |
 | Agent process id + start time | `wfl progress` command text (only the parsed labels and statuses) |
 | The same sanitized events in `spool.jsonl` until drained; loss counters with session ids | Anything else in the spool: it holds only contract events |
 

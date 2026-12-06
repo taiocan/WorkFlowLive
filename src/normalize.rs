@@ -48,11 +48,12 @@ pub fn normalize(provider: Provider, raw: &Value, wo_env: Option<String>, ts_us:
     let kind = match (hook, tool) {
         ("SessionStart", _) => Kind::SessionStart,
         ("UserPromptSubmit", _) => Kind::PromptSubmit,
-        ("Stop", _) => Kind::Stop,
+        // WO-P14: only a bounded first paragraph of the agent's closing message is kept.
+        ("Stop", _) => Kind::Stop { summary: s(raw, "last_assistant_message").and_then(crate::event::turn_summary) },
         ("SessionEnd", _) => Kind::SessionEnd { reason: s(raw, "reason").map(str::to_string) },
         // Claude 2.1.332 notification_type: permission_prompt | idle_prompt | elicitation_dialog | auth_success
         ("Notification", _) => match s(raw, "notification_type").unwrap_or("") {
-            "idle_prompt" => Kind::Stop, // "Claude is waiting for your input": the turn is over
+            "idle_prompt" => Kind::Stop { summary: None }, // "Claude is waiting for your input": the turn is over
             "permission_prompt" => Kind::WaitingInput { reason: Some("permission".into()) },
             "elicitation_dialog" => Kind::WaitingInput { reason: Some("question".into()) },
             "" => Kind::WaitingInput { reason: None },
@@ -249,9 +250,22 @@ mod tests {
     }
 
     #[test]
+    fn stop_keeps_only_a_bounded_first_paragraph_of_the_closing_message() {
+        let msg = format!("**All 90 tests passed.** They confirm the `log` is unchanged.\n\n- SECRET detail in a list\n\n{}", "x ".repeat(500));
+        let e = n(json!({"session_id":"s","hook_event_name":"Stop","last_assistant_message":msg})).unwrap();
+        assert_eq!(e.kind, Kind::Stop { summary: Some("All 90 tests passed. They confirm the log is unchanged.".into()) });
+        assert!(!serde_json::to_string(&e).unwrap().contains("SECRET"));
+        let long = "word ".repeat(100);
+        let Kind::Stop { summary: Some(s) } = n(json!({"session_id":"s","hook_event_name":"Stop","last_assistant_message":long})).unwrap().kind else { panic!() };
+        assert!(s.chars().count() <= crate::event::MAX_LABEL && s.ends_with('…'), "{s}");
+        let e = n(json!({"session_id":"s","hook_event_name":"Stop"})).unwrap();
+        assert_eq!(e.kind, Kind::Stop { summary: None });
+    }
+
+    #[test]
     fn notification_types_are_distinguished() {
         let note = |t: &str| n(json!({"session_id":"s","hook_event_name":"Notification","message":"x","notification_type":t}));
-        assert_eq!(note("idle_prompt").unwrap().kind, Kind::Stop);
+        assert_eq!(note("idle_prompt").unwrap().kind, Kind::Stop { summary: None });
         assert_eq!(note("permission_prompt").unwrap().kind, Kind::WaitingInput { reason: Some("permission".into()) });
         assert!(note("auth_success").is_none());
     }

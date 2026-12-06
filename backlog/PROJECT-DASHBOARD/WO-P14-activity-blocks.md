@@ -11,45 +11,33 @@ PRODUCT · usability need shown in daily use · After: P13
 
 ## Need
 
-Codex has no plan tool, so its card shows only "Unstructured activity · last tool: Bash", even during hours of work. The dashboard should visualise what WorkFlow Live actually observes, without reconstructing what the agent intends.
+The dashboard must answer the charter's questions: what is the agent working on; which parts of the WO are complete; what remains. Codex reports no plan, and the first P14 design (observed-activity blocks) failed in use (see Results). Revised design approved by the user on 2026-12-06 as a rendered concept.
 
 ## Deliverable
 
-The hook classifies each observed tool call into one of six fixed categories and sends only the category.
+Each session shows three separate layers: WO scope quoted from the WO file, the agent's own plan or end-of-turn words, and a compact observed-activity line.
 
-| Category | Examples |
-|---|---|
-| Explore | Read, search, list |
-| Implement | Write, edit, patch |
-| Build | Compile, package |
-| Test | Test, lint, validate |
-| Git | Git operations |
-| Other | Unrecognised or ambiguous |
+| Layer | Source | Shown |
+|---|---|---|
+| Work order scope | WO file | Deliverable (first paragraph, ≤140 chars) and acceptance criteria (collapsed). Never tracked or ticked off. |
+| Agent | the agent | Plan blocks exactly as before. Otherwise "No plan reported by the agent" and its end-of-turn summary: first paragraph of `last_assistant_message`, ≤139 chars, stored. |
+| Observed | hooks | One muted line per segment: counting window, turns, reads/searches, edits, builds, test/check runs, git and other commands, last activity. No blocks, no animation. |
 
-- A small deterministic classifier with a fixed vocabulary (tool name, or program and first subcommand of a shell command). Compound commands whose parts disagree are Other. The command is inspected in memory and discarded; only the category is transmitted or stored.
-- Event contract: optional `category` on activity events; older events stay readable.
-- Collector: consecutive activities of the same category are merged; bounded per session.
-- UI reuses the block row, with five rules:
-  1. Native plan blocks when available.
-  2. Otherwise observed activity blocks.
-  3. Consecutive activities of the same category are merged.
-  4. The latest eight blocks per execution segment are kept.
-  5. Only the latest block is animated, and only while current activity supports it. Historical activity is never shown as completed planned tasks.
-- Claude's hook matcher is not widened; Claude plan visualisation is unchanged.
+- Hooks observe Claude's native file tools (Read, Edit, Write, MultiEdit, NotebookEdit, Grep, Glob) and Codex `apply_patch`; inputs and outputs are never kept.
+- The first design's observed blocks are removed.
 
 ## Acceptance criteria
 
-1. Real Codex activity produces meaningful horizontal blocks without agent cooperation.
-2. Existing Claude plan visualisation is unchanged.
-3. No command content is transmitted or persisted (privacy test).
-4. Existing history remains readable; storage remains bounded.
-5. Hooks remain fail-open and within existing performance limits.
-6. Unknown activity is never presented as known (Other is shown as Other).
-7. Regression tests (classifier, state, view, isolated real-binary) plus one legitimate Codex session after deployment.
+1. The rendered page separates WO scope, agent-reported content and observed activity, and matches the approved concept.
+2. The user judges the dashboard informative in ordinary development with Claude and Codex.
+3. Claude plan visualisation is unchanged.
+4. No command, file content, prompt or message text beyond the bounded summary is stored (privacy test).
+5. Counts never claim more than was counted: the window starts at the first counted observation.
+6. Hooks stay fail-open and within performance limits; existing history stays readable.
 
 ## Exclusions
 
-Shell-command semantic interpretation beyond the fixed vocabulary, project-specific rules, inferred plans, percentages, command history or feeds, new panels, architecture mapping.
+Transcript reading, inferred progress or plans, percentages, project-specific rules, command history or feeds, new panels, additional LLM calls, architecture mapping.
 
 ## Final E2E acceptance (ordinary development, P13 + P14)
 

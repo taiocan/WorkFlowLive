@@ -184,8 +184,9 @@ const CLAUDE: Agent = Agent {
     events: &[
         ("SessionStart", None),
         ("UserPromptSubmit", None),
-        // Bash: to observe `wfl wo` declarations (WO-P11); other commands give tool-name activity only.
-        ("PostToolUse", Some("TaskCreate|TaskUpdate|TodoWrite|Bash")),
+        // Bash: `wfl wo` declarations (WO-P11) and command activity. File tools (WO-P14): observed
+        // activity counts only; nothing of their input or output is kept.
+        ("PostToolUse", Some("TaskCreate|TaskUpdate|TodoWrite|Bash|Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob")),
         ("TaskCreated", None),
         ("TaskCompleted", None),
         ("Notification", None),
@@ -205,6 +206,11 @@ const CODEX: Agent = Agent {
         ("SessionStart", None),
         ("UserPromptSubmit", None),
         ("PostToolUse", Some("Bash")),
+        // WO-P14: file edits. One entry per name, so it works whether Codex matchers are exact
+        // names or patterns; whichever name Codex reports for apply_patch is classified Implement.
+        ("PostToolUse", Some("apply_patch")),
+        ("PostToolUse", Some("Edit")),
+        ("PostToolUse", Some("Write")),
         ("PermissionRequest", None),
         ("Stop", None),
         // Codex 0.173+ embeds a `session-end.command.input` hook schema (WO-P13): the only

@@ -2,9 +2,9 @@
 //! Pure function of (backlog, state, now) — easy to test, nothing invented.
 
 use crate::backlog::{Project, WoKey};
-use crate::event::TaskStatus;
+use crate::event::{Category, TaskStatus};
 use crate::spool::{self, Loss};
-use crate::state::{associate_segment, liveness, IDLE_AFTER_US, Association, Liveness, Segment, Session, State, WoIndex};
+use crate::state::{associate_segment, liveness, Association, Liveness, Segment, Session, State, WoIndex};
 use serde::Serialize;
 
 pub struct Backlog<'a>(pub &'a [Project]);
@@ -33,18 +33,29 @@ pub struct BlockView {
     pub status: &'static str,
 }
 
-/// One observed-activity block (WO-P14): what was observed, never a planned task.
+/// Observed tool calls of one segment (WO-P14): counts, not progress.
 #[derive(Serialize)]
-pub struct ActivityView {
-    pub label: &'static str,
-    /// `current`: the latest block while recent activity supports it; else `observed`.
-    pub state: &'static str,
-    pub since_us: u64,
-    pub last_us: u64,
+pub struct ObservedView {
+    /// Counting window start: the first counted observation in this segment.
+    pub since_us: Option<u64>,
+    pub turns: u32,
+    pub explore: u32,
+    pub implement: u32,
+    pub build: u32,
+    pub test: u32,
+    pub git: u32,
+    pub other: u32,
+    /// The last observed activity: category label and time.
+    pub last_label: Option<&'static str>,
+    pub last_us: Option<u64>,
 }
 
-/// Observed-activity blocks shown per execution segment.
-pub const ACTIVITY_SHOWN: usize = 8;
+/// The agent's own end-of-turn words (WO-P14), shortened; not verified.
+#[derive(Serialize)]
+pub struct SummaryView {
+    pub text: String,
+    pub at_us: u64,
+}
 
 #[derive(Serialize)]
 pub struct SessionView {
@@ -61,13 +72,10 @@ pub struct SessionView {
     pub repo: Option<String>,
     /// Empty = no structured plan → shown as unstructured activity.
     pub blocks: Vec<BlockView>,
-    /// "agent_plan" (blocks), "observed_activity" (activity) or "none".
-    pub plan_source: &'static str,
-    /// Observed activity of this segment, latest `ACTIVITY_SHOWN` runs, only without a plan.
-    pub activity: Vec<ActivityView>,
-    /// Earlier runs of this segment not shown.
-    #[serde(skip_serializing_if = "is_zero")]
-    pub activity_earlier: usize,
+    /// The agent's latest end-of-turn summary in this segment.
+    pub summary: Option<SummaryView>,
+    /// Observed tool-call counts of this segment.
+    pub observed: Option<ObservedView>,
     pub reported_complete: bool,
     /// Events of this session known to be lost (spool overflow, unreadable, rejected).
     /// Present means: this session's history is incomplete.
@@ -97,10 +105,6 @@ pub struct SegmentView {
     pub ended_by: Option<String>,
 }
 
-fn is_zero(n: &usize) -> bool {
-    *n == 0
-}
-
 fn declared_text(d: &Option<String>) -> String {
     d.as_deref().map(|w| format!("agent declared {w}")).unwrap_or_else(|| "agent declared no work order".into())
 }
@@ -119,6 +123,9 @@ pub struct WoView {
     pub backlog_status_source: &'static str,
     pub terminal: bool,
     pub discrepancy: Option<String>,
+    /// Scope quoted from the WO file (WO-P14): never tracked or ticked off.
+    pub deliverable: Option<String>,
+    pub criteria: Vec<String>,
     /// The newest `MAX_SESSIONS_PER_WO` sessions; older ones via `/p/<id>/history`.
     pub sessions: Vec<SessionView>,
     /// Stored sessions older than the ones shown.
@@ -357,35 +364,21 @@ fn session_view(s: &Session, seg: &Segment, assoc: &Association, conflict: Optio
         })
         .collect();
     let reported_complete = !blocks.is_empty() && blocks.iter().all(|b| b.status == "completed");
-    // WO-P14: without a plan, show what was observed. Only the latest run may be current, and
-    // only while the session is working and that run is recent.
-    let (activity, activity_earlier) = if blocks.is_empty() {
-        let runs: Vec<_> = s.activity_in(seg).collect();
-        let skip = runs.len().saturating_sub(ACTIVITY_SHOWN);
-        let n = runs.len();
-        let current = |i: usize, last: u64| i + 1 == n && seg.end.is_none() && live == Liveness::Working && now.saturating_sub(last) <= IDLE_AFTER_US;
-        let v = runs
-            .iter()
-            .enumerate()
-            .skip(skip)
-            .map(|(i, r)| ActivityView {
-                label: r.category.label(),
-                state: if current(i, r.last_ts) { "current" } else { "observed" },
-                since_us: r.first_ts,
-                last_us: r.last_ts,
-            })
-            .collect();
-        (v, skip)
-    } else {
-        (Vec::new(), 0)
-    };
-    let plan_source = if !blocks.is_empty() {
-        "agent_plan"
-    } else if !activity.is_empty() {
-        "observed_activity"
-    } else {
-        "none"
-    };
+    // WO-P14: the agent's own words and the observed counts of this segment.
+    let act = s.seg_activity.get(&seg.start);
+    let summary = act.and_then(|a| a.summary.as_ref()).map(|(at, text)| SummaryView { text: text.clone(), at_us: *at });
+    let observed = act.filter(|a| a.turns > 0 || a.counts.iter().any(|c| *c > 0)).map(|a| ObservedView {
+        since_us: a.since,
+        turns: a.turns,
+        explore: a.counts[Category::Explore as usize],
+        implement: a.counts[Category::Implement as usize],
+        build: a.counts[Category::Build as usize],
+        test: a.counts[Category::Test as usize],
+        git: a.counts[Category::Git as usize],
+        other: a.counts[Category::Other as usize],
+        last_label: a.last.map(|(c, _)| c.label()),
+        last_us: a.last.map(|(_, t)| t),
+    });
     let (src, reason) = match assoc {
         Association::Assigned { source, .. } => (Some(*source), None),
         Association::Unassigned { reason } => (None, Some(reason.clone())),
@@ -403,9 +396,8 @@ fn session_view(s: &Session, seg: &Segment, assoc: &Association, conflict: Optio
         conflict,
         repo: s.repo.clone(),
         blocks,
-        plan_source,
-        activity,
-        activity_earlier,
+        summary,
+        observed,
         reported_complete,
         lost: None,
         segment_start: seg.start,
@@ -491,6 +483,8 @@ pub fn build(projects: &[Project], state: &State, now_us: u64) -> View {
                                 backlog_status_source: w.status_source,
                                 terminal: w.terminal,
                                 discrepancy: w.discrepancy.clone(),
+                                deliverable: w.deliverable.clone(),
+                                criteria: w.criteria.clone(),
                                 sessions: sessions.into_iter().take(MAX_SESSIONS_PER_WO).map(|(_, s)| s).collect(),
                             }
                         })
@@ -533,6 +527,8 @@ mod tests {
                         status_source: "readme",
                         terminal: false,
                         discrepancy: None,
+                        deliverable: None,
+                        criteria: Vec::new(),
                     })
                     .collect(),
             }],
@@ -817,7 +813,7 @@ mod tests {
         // A late event re-creates the evicted session: it is flagged incomplete, and evicting
         // it again does not count it twice.
         let mut late = ev_at("u", A, None, 300_500);
-        late.kind = Kind::Stop;
+        late.kind = Kind::Stop { summary: None };
         back2.apply(&late);
         let v = project_page(&p, &back2);
         assert!(v.unassigned.iter().any(|s| s.session_short == "u" && s.earlier_removed), "earlier history marked as removed");
@@ -900,38 +896,32 @@ mod tests {
     fn act(c: crate::event::Category) -> Kind {
         Kind::Activity { tool: "Bash".into(), category: Some(c) }
     }
-    fn acts(v: &View, wo: &str) -> Vec<Vec<(&'static str, &'static str)>> {
-        let w = v.projects[0].initiatives[0].work_orders.iter().find(|w| w.id == wo).unwrap();
-        w.sessions.iter().map(|s| s.activity.iter().map(|a| (a.label, a.state)).collect()).collect()
+    fn sess_of<'a>(v: &'a View, wo: &str) -> &'a SessionView {
+        &v.projects[0].initiatives[0].work_orders.iter().find(|w| w.id == wo).unwrap().sessions[0]
     }
 
     #[test]
-    fn observed_activity_is_shown_without_a_plan_and_only_the_latest_is_current() {
+    fn a_session_shows_the_agents_words_and_observed_counts_never_as_blocks() {
         use crate::event::Category::*;
         let p = project(A, "WO-1");
         let mut st = State::default();
         start_at(&mut st, "ac", A, Some("WO-1"), 1_000);
-        for (i, c) in [Explore, Explore, Implement, Test, Git].into_iter().enumerate() {
-            apply(&mut st, "ac", 2_000 + i as u64 * 1_000, act(c));
+        apply(&mut st, "ac", 1_500, Kind::PromptSubmit);
+        for (i, c) in [Explore, Explore, Implement, Test, Git, Other].into_iter().enumerate() {
+            apply(&mut st, "ac", 2_000 + i as u64 * 100, act(c));
         }
-        let v = super::project(&p, &st, &spool::Stats::default(), 7_000);
-        let s = &v.projects[0].initiatives[0].work_orders[0].sessions[0];
-        assert_eq!(s.plan_source, "observed_activity");
-        assert!(s.blocks.is_empty() && !s.reported_complete, "activity never becomes plan blocks");
-        assert_eq!(acts(&v, "WO-1")[0], [("Explore", "observed"), ("Implement", "observed"), ("Test", "observed"), ("Git", "current")]);
-        // End of turn: nothing is current any more.
-        apply(&mut st, "ac", 8_000, Kind::Stop);
-        let v = super::project(&p, &st, &spool::Stats::default(), 9_000);
-        assert!(acts(&v, "WO-1")[0].iter().all(|a| a.1 == "observed"));
-        // Silence: quiet, nothing current.
-        apply(&mut st, "ac", 10_000, Kind::PromptSubmit);
-        apply(&mut st, "ac", 11_000, act(Explore));
-        let v = super::project(&p, &st, &spool::Stats::default(), 11_000 + IDLE_AFTER_US + 1);
-        assert!(acts(&v, "WO-1")[0].iter().all(|a| a.1 == "observed"));
+        apply(&mut st, "ac", 3_000, Kind::Stop { summary: Some("All 90 tests passed.".into()) });
+        let v = super::project(&p, &st, &spool::Stats::default(), 4_000);
+        let s = sess_of(&v, "WO-1");
+        assert!(s.blocks.is_empty() && !s.reported_complete, "observed activity never becomes plan blocks");
+        let o = s.observed.as_ref().unwrap();
+        assert_eq!((o.turns, o.explore, o.implement, o.test, o.git, o.other), (1, 2, 1, 1, 1, 1));
+        assert_eq!((o.last_label, o.last_us), (Some("Other"), Some(2_500)));
+        assert_eq!(s.summary.as_ref().map(|m| (m.text.as_str(), m.at_us)), Some(("All 90 tests passed.", 3_000)));
     }
 
     #[test]
-    fn a_plan_wins_over_activity_and_renders_as_before() {
+    fn a_plan_renders_as_before_alongside_the_agents_words() {
         use crate::event::Category::*;
         let p = project(A, "WO-1");
         let mut st = State::default();
@@ -939,39 +929,38 @@ mod tests {
         apply(&mut st, "pl", 2_000, act(Explore));
         apply(&mut st, "pl", 3_000, task("1", "Plan step", None));
         let v = super::project(&p, &st, &spool::Stats::default(), 4_000);
-        let s = &v.projects[0].initiatives[0].work_orders[0].sessions[0];
-        assert_eq!(s.plan_source, "agent_plan");
-        assert!(s.activity.is_empty());
         assert_eq!(row(&v, "WO-1")[0].2, "Plan step:pending");
+        assert_eq!(sess_of(&v, "WO-1").observed.as_ref().map(|o| o.explore), Some(1));
     }
 
     #[test]
-    fn activity_is_per_segment_and_the_latest_eight_are_kept() {
+    fn words_and_counts_belong_to_their_segment() {
         use crate::event::Category::*;
         let p = project_wos(A, &["WO-1", "WO-2"]);
         let mut st = State::default();
         start_at(&mut st, "sg", A, Some("WO-1"), 1_000);
         apply(&mut st, "sg", 2_000, act(Explore));
+        apply(&mut st, "sg", 2_500, Kind::Stop { summary: Some("Explored.".into()) });
         apply(&mut st, "sg", 3_000, declare(Some("WO-2")));
-        for i in 0..10u64 {
-            apply(&mut st, "sg", 4_000 + i * 100, act(if i % 2 == 0 { Implement } else { Test }));
-        }
-        let v = super::project(&p, &st, &spool::Stats::default(), 6_000);
-        assert_eq!(acts(&v, "WO-1")[0], [("Explore", "observed")], "a closed segment has nothing current");
-        let w2 = v.projects[0].initiatives[0].work_orders.iter().find(|w| w.id == "WO-2").unwrap();
-        assert_eq!(w2.sessions[0].activity.len(), ACTIVITY_SHOWN);
-        assert_eq!(w2.sessions[0].activity_earlier, 2);
-        assert_eq!(w2.sessions[0].activity.last().map(|a| (a.label, a.state)), Some(("Test", "current")));
+        apply(&mut st, "sg", 4_000, act(Test));
+        let v = super::project(&p, &st, &spool::Stats::default(), 5_000);
+        let s1 = sess_of(&v, "WO-1");
+        assert_eq!((s1.observed.as_ref().unwrap().explore, s1.observed.as_ref().unwrap().test), (1, 0));
+        assert_eq!(s1.summary.as_ref().unwrap().text, "Explored.");
+        let s2 = sess_of(&v, "WO-2");
+        assert_eq!((s2.observed.as_ref().unwrap().explore, s2.observed.as_ref().unwrap().test), (0, 1));
+        assert!(s2.summary.is_none(), "an earlier segment's words are not shown on the next");
     }
 
     #[test]
-    fn a_session_without_categorised_activity_has_no_source() {
+    fn a_session_without_observations_has_none() {
         let p = project(A, "WO-1");
         let mut st = State::default();
         start_at(&mut st, "no", A, Some("WO-1"), 1_000);
         apply(&mut st, "no", 2_000, Kind::Activity { tool: "Bash".into(), category: None });
         let v = super::project(&p, &st, &spool::Stats::default(), 3_000);
-        assert_eq!(v.projects[0].initiatives[0].work_orders[0].sessions[0].plan_source, "none");
+        let s = sess_of(&v, "WO-1");
+        assert!(s.observed.is_none() && s.summary.is_none());
     }
 
     #[test]

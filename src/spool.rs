@@ -281,7 +281,7 @@ mod tests {
             agent_pid: None,
             agent_start: None,
             agent_checked: false,
-            kind: Kind::Stop,
+            kind: Kind::Stop { summary: None },
         }
     }
     fn line_len(e: &Event) -> u64 {

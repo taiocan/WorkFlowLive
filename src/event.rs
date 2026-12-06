@@ -136,8 +136,13 @@ pub enum Kind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    /// A turn ended. The session is NOT complete.
-    Stop,
+    /// A turn ended. The session is NOT complete. `summary` (WO-P14) is the first paragraph of
+    /// the agent's own closing message, cleaned and at most `MAX_LABEL` chars; the rest of the
+    /// message is never kept.
+    Stop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
     SessionEnd {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -186,6 +191,29 @@ pub struct Event {
     pub agent_checked: bool,
     #[serde(flatten)]
     pub kind: Kind,
+}
+
+/// WO-P14: the agent's own turn summary — the first paragraph of its closing message, without
+/// Markdown emphasis, cut at a word boundary to at most `MAX_LABEL` chars. Nothing else is kept.
+pub fn turn_summary(message: &str) -> Option<String> {
+    let para = message.split("\n\n").map(str::trim).find(|p| !p.is_empty())?;
+    let plain: String = para.replace("**", "").replace('`', "");
+    let plain = plain.trim_start_matches(['#', '-', '*', ' ']);
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    let mut out = String::new();
+    for w in words {
+        let extra = if out.is_empty() { 0 } else { 1 };
+        if out.chars().count() + extra + w.chars().count() > MAX_LABEL - 2 {
+            out.push('…');
+            break;
+        }
+        if extra == 1 {
+            out.push(' ');
+        }
+        out.push_str(w);
+    }
+    let out = clean_label(&out);
+    (!out.is_empty()).then_some(out)
 }
 
 /// Truncate to MAX_LABEL chars, strip control characters, collapse whitespace.
@@ -271,6 +299,9 @@ impl Event {
             }
             Kind::Activity { tool, .. } => {
                 *tool = clean_label(tool);
+            }
+            Kind::Stop { summary: Some(s) } => {
+                *s = clean_label(s);
             }
             Kind::SessionEnd { reason } => {
                 if let Some(r) = reason {

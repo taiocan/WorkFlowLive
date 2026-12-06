@@ -840,5 +840,5 @@ fn sim(args: &[String]) {
         }
         send(up(&id, None, TaskStatus::Completed));
     }
-    send(Kind::Stop);
+    send(Kind::Stop { summary: None });
 }

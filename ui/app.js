@@ -72,28 +72,40 @@ function sessionMeta(s, withUnassign) {
   return m;
 }
 
-// WO-P14: without a plan, what the hook observed — categories of tool calls, never planned
-// tasks. No ✓, no status: only the latest block is marked current, while activity supports it.
-function observed(s) {
-  const wrap = el('div');
-  const last = s.activity[s.activity.length - 1];
-  wrap.append(el('div', 'source', 'Observed activity — no plan reported · last: ' + last.label + ' · ' + ago(last.last_us)
-    + (s.activity_earlier ? ' · ' + s.activity_earlier + ' earlier not shown' : '')));
-  const t = el('div', 'track');
-  s.activity.forEach((a, i) => {
-    if (i) t.append(el('div', 'connector'));
-    const step = el('div', 'step obs ' + a.state);
-    step.title = (a.state === 'current' ? 'Current activity' : 'Observed activity') + ', ' + hhmm(a.since_us) + '–' + hhmm(a.last_us);
-    step.append(el('div', 'label', a.label));
-    t.append(step);
-  });
-  wrap.append(t);
-  return wrap;
+// WO-P14: the agent's own end-of-turn words, quoted and shortened (not verified).
+function said(s) {
+  if (!s.summary) return null;
+  const box = el('div', 'said');
+  box.append(el('span', 'src', 'Agent · end of turn ' + hhmm(s.summary.at_us)), el('q', '', s.summary.text));
+  return box;
+}
+
+// WO-P14: what the hooks observed in this segment, as counts: activity, not progress.
+function observedLine(s) {
+  const o = s.observed;
+  if (!o) return null;
+  const n = (k, one, many) => (o[k] ? o[k] + ' ' + (o[k] === 1 ? one : many) : null);
+  const LAST = { Explore: 'read/search', Implement: 'edit', Build: 'build', Test: 'test/check run', Git: 'git command', Other: 'other command' };
+  const parts = [
+    o.since_us ? 'since ' + hhmm(o.since_us) : null,
+    o.turns ? o.turns + (o.turns === 1 ? ' turn' : ' turns') : null,
+    n('explore', 'read/search', 'reads/searches'),
+    n('implement', 'edit', 'edits'),
+    n('build', 'build', 'builds'),
+    n('test', 'test/check run', 'test/check runs'),
+    n('git', 'git command', 'git commands'),
+    n('other', 'other command', 'other commands'),
+    o.last_label ? 'last: ' + LAST[o.last_label] + ' ' + ago(o.last_us) : null,
+  ].filter(Boolean);
+  const line = el('div', 'obs-line');
+  line.append(el('span', 'src', 'Observed'), document.createTextNode(parts.join(' · ')));
+  return line;
 }
 
 function track(s) {
-  if (!s.blocks.length && s.activity && s.activity.length) return observed(s);
   if (!s.blocks.length) {
+    // No plan: say so plainly; the agent's words and the observed line follow.
+    if (s.summary || s.observed) return el('div', 'noplan', 'No plan reported by the agent');
     return el('div', 'unstructured', 'Unstructured activity — no plan reported' + (s.last_tool ? ' · last tool: ' + s.last_tool : ''));
   }
   const t = el('div', 'track');
@@ -125,6 +137,10 @@ function sessionBlock(s, withUnassign) {
   if (s.earlier_removed) wrap.append(el('div', 'warn', '⚠ History incomplete: earlier activity of this session was removed by the storage limit'));
   if (s.conflict) wrap.append(el('div', 'warn', '⚠ ' + s.conflict));
   wrap.append(track(s));
+  const words = said(s);
+  if (words) wrap.append(words);
+  const obs = observedLine(s);
+  if (obs) wrap.append(obs);
   return wrap;
 }
 
@@ -155,6 +171,22 @@ async function loadHistory(w, box, before, pages) {
   box.append(more);
 }
 
+// WO-P14: scope quoted from the WO file — what "done" means; never tracked or ticked off.
+function scope(w) {
+  const box = el('div', 'scope');
+  box.append(el('span', 'src', 'Work order scope'));
+  if (w.deliverable) box.append(el('div', 'deliv', w.deliverable));
+  if (w.criteria.length) {
+    const d = el('details');
+    d.append(el('summary', '', w.criteria.length + (w.criteria.length === 1 ? ' acceptance criterion' : ' acceptance criteria')));
+    const ol = el('ol');
+    w.criteria.forEach(c => ol.append(el('li', '', c)));
+    d.append(ol);
+    box.append(d);
+  }
+  return box;
+}
+
 function woRow(w) {
   const row = el('div', 'wo' + (w.sessions.length ? '' : ' quiet'));
   const info = el('div');
@@ -163,6 +195,7 @@ function woRow(w) {
   meta.append(el('span', 'chip', 'Backlog: ' + (w.backlog_status || 'no status')));
   info.append(meta);
   if (w.discrepancy) info.append(el('div', 'warn', '⚠ ' + w.discrepancy));
+  if (w.sessions.length && (w.deliverable || w.criteria.length)) info.append(scope(w));
   if (w.removed_by_limit) {
     info.append(el('div', 'warn', (w.removed_is_lower_bound ? 'At least ' : '') + w.removed_by_limit + ' older session(s) removed by the storage limit'));
   }

@@ -47,7 +47,17 @@ pub struct WorkOrder {
     pub status_source: &'static str,
     pub terminal: bool,
     pub discrepancy: Option<String>,
+    /// First paragraph of the WO's `## Deliverable` section, quoted (WO-P14). Scope, not status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliverable: Option<String>,
+    /// Top-level items of its `## Acceptance criteria` section, quoted, first line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<String>,
 }
+
+/// Bounds on quoted WO scope.
+const MAX_DELIVERABLE: usize = 140;
+const MAX_CRITERIA: usize = 12;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Initiative {
@@ -122,6 +132,53 @@ struct FileInfo {
     title: String,
     status_text: Option<String>,
     actionable: Option<bool>,
+    deliverable: Option<String>,
+    criteria: Vec<String>,
+}
+
+/// Lines of the `## <name>…` section (up to the next `## ` heading).
+fn section<'a>(body: &'a str, name: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in body.lines() {
+        if let Some(h) = line.strip_prefix("## ") {
+            inside = h.trim().to_ascii_lowercase().starts_with(name);
+            continue;
+        }
+        if inside {
+            out.push(line);
+        }
+    }
+    out
+}
+
+fn plain(s: &str, max: usize) -> String {
+    let s: String = s.replace("**", "").replace('`', "");
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= max {
+        return s;
+    }
+    let cut: String = s.chars().take(max).collect();
+    format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |(a, _)| a))
+}
+
+/// WO-P14: the deliverable's first paragraph and the acceptance criteria's top-level items.
+fn scope(body: &str) -> (Option<String>, Vec<String>) {
+    let para: Vec<&str> = section(body, "deliverable").into_iter().skip_while(|l| l.trim().is_empty()).take_while(|l| !l.trim().is_empty()).collect();
+    let deliverable = (!para.is_empty()).then(|| plain(&para.join(" "), MAX_DELIVERABLE));
+    let criteria = section(body, "acceptance")
+        .into_iter()
+        .filter_map(|l| {
+            let item = l.strip_prefix("- ").or_else(|| {
+                let (n, rest) = l.split_once(". ")?;
+                n.chars().all(|c| c.is_ascii_digit()).then_some(rest)
+            })?;
+            Some(plain(item, crate::event::MAX_LABEL))
+        })
+        .filter(|s| !s.is_empty())
+        .take(MAX_CRITERIA)
+        .collect();
+    (deliverable, criteria)
 }
 
 fn parse_wo_file(text: &str) -> FileInfo {
@@ -143,6 +200,7 @@ fn parse_wo_file(text: &str) -> FileInfo {
             body = &rest[end + 4..];
         }
     }
+    let (deliverable, criteria) = scope(body);
     let mut title = String::new();
     for line in body.lines().take(60) {
         let t = line.trim();
@@ -169,7 +227,7 @@ fn parse_wo_file(text: &str) -> FileInfo {
             title = rest.to_string();
         }
     }
-    FileInfo { title, status_text, actionable }
+    FileInfo { title, status_text, actionable, deliverable, criteria }
 }
 
 /// Parse the README table: rows whose first cell names a WO, column titled exactly "Status".
@@ -249,6 +307,8 @@ pub fn scan_initiative(dir: &Path) -> Option<Initiative> {
             status_source,
             terminal,
             discrepancy,
+            deliverable: info.deliverable,
+            criteria: info.criteria,
         });
     }
     if wos.is_empty() {
@@ -319,5 +379,15 @@ mod tests {
         assert_eq!(norm_status("Done (owner page check open)"), "DONE");
         assert_eq!(norm_status("IMPLEMENTED — 2026-11-22"), "IMPLEMENTED");
         assert_eq!(norm_status("**Accepted**"), "ACCEPTED");
+    }
+
+    #[test]
+    fn work_order_scope_is_quoted_from_its_sections() {
+        let text = "---\nstatus: PENDING\n---\n# WO-X1 — Title\n\n## Deliverable\n\nSafe, **bounded** sources selected\nand retained.\n\nSecond paragraph ignored.\n\n## Acceptance criteria\n\n**Mandatory:**\n1. Both searches are `recorded`.\n   continuation line ignored\n2. Private addresses are refused.\n- A bullet item.\n  - nested ignored\n\n## Results\n1. not a criterion\n";
+        let f = parse_wo_file(text);
+        assert_eq!(f.deliverable.as_deref(), Some("Safe, bounded sources selected and retained."));
+        assert_eq!(f.criteria, ["Both searches are recorded.", "Private addresses are refused.", "A bullet item."]);
+        let none = parse_wo_file("# WO-X2 — No sections\n");
+        assert!(none.deliverable.is_none() && none.criteria.is_empty());
     }
 }
