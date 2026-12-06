@@ -81,3 +81,13 @@ Status: **DEPLOYED — AWAITING LIVE-USE VERIFICATION** (implemented and deploye
   - project tools (CodeOS workflow check/qualify, reviewer) and `python3` scripts, which a fixed generic vocabulary cannot name (project-specific rules are excluded by design).
 - **Assessment:** the work in this session is mostly reading and running verification, so even a better generic classifier would show mainly "Explore … Test". Observed tool categories have a low ceiling for insight; what the agent is working on is known only to the agent.
 - Disposition is the user's decision; nothing changed.
+
+### GUI review against intent (2026-12-06, rendered pages of the production state)
+
+The rendered EvidenceAtlas, WorkFlowLive and Codeos pages were reviewed against the deliverable. Findings (recorded, not fixed):
+
+1. **Observed activity looks like reported progress.** The current observed block uses the blue border and moving dot that the legend defines as "Agent reported in progress… the moving dot marks an active phase". The footer says "Blocks show what agents reported through hooks", and the legend has no entry for observed activity. This contradicts rule 5 (never present observed activity as planned or reported work).
+2. **Claude sessions without a plan show a distorted picture.** Claude's hook observes only Bash (the matcher was deliberately not widened), so Read/Edit/Write are invisible. Session `a6510e35` implemented P13/P14 for hours, yet its blocks show only Other / Git / Explore and never Implement. This fails the intent "blocks reflect actual exploration, implementation, build, testing and Git".
+3. **Codex: Other dominates** (see above). `write_stdin` polls create Other blocks between real commands, so the row alternates Explore / Other.
+4. **Blocks carry no weight or time.** One call and fifty calls render identically; times are only in a tooltip. Even correct categories say little about the course of the work.
+5. Claude plan rendering on the Codeos and EvidenceAtlas pages is unchanged (as intended).

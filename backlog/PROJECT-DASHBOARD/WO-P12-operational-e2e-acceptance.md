@@ -80,3 +80,5 @@ The architecture dashboard proposed elsewhere is not a prerequisite.
 - Performance or reliability testing, already done in WO-P9.
 
 ## Results
+
+- **2026-12-06, WorkFlowLive, session `a6510e35` (Claude Code):** the agent executed WO-P13 and WO-P14 for several hours **without declaring them** with `wfl wo`, although `CLAUDE.local.md` was loaded. The session stayed under its earlier manual link to WO-P11, and the P13/P14 rows show "No observed agent session". Scenario 3b: **FAIL** for this session (convention not followed by the agent). Recorded as evidence, not as a WorkFlow Live defect.
