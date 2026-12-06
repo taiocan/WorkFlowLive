@@ -1,7 +1,7 @@
 ---
 artifact_type: work_order
 id: WO-P14
-status: PENDING
+status: DEPLOYED
 actionable: true
 ---
 
@@ -51,9 +51,20 @@ The hook classifies each observed tool call into one of six fixed categories and
 
 Shell-command semantic interpretation beyond the fixed vocabulary, project-specific rules, inferred plans, percentages, command history or feeds, new panels, architecture mapping.
 
+## Final E2E acceptance (ordinary development, P13 + P14)
+
+- Two concurrent Codex sessions remain independent when one closes.
+- Activity blocks reflect actual exploration, implementation, build, testing and Git operations.
+- Consecutive activities merge correctly and the eight-block limit works.
+- Historical activity is not presented as completed planned work.
+- Claude's structured workflow visualisation is unaffected.
+- Codex emits `SessionEnd` on exit (or the session shows Waiting/Unknown, never failed).
+
+The open question is now whether the dashboard gives meaningful insight in everyday use; that is assessed through use before any further improvement. Further development is limited to observed operational defects.
+
 ## Results
 
-Status: implemented and deployed; **not yet operationally demonstrated**.
+Status: **DEPLOYED — AWAITING LIVE-USE VERIFICATION** (implemented and deployed; not yet operationally demonstrated).
 
 - **Implemented (`c037d18`):** `src/activity.rs` classifier; optional `category` on activity events; bounded runs in the collector (64 per session, dropped counted); view `plan_source`/`activity`/`activity_earlier`; UI observed blocks with no status, current only while working. Claude's hook matcher is unchanged.
 - **Tests:** classifier table (including compound, heredoc and ambiguous commands), merge/bounds/legacy state, per-segment view and the latest-8 rule, plan precedence, and a real-binary Codex test whose privacy check finds no command, prompt or output text in `events.jsonl` or `state.json`; hook time within limits.
