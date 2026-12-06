@@ -110,3 +110,9 @@ The user reviewed the revised design: the three-layer model is right, but not ev
 - **Deployment (21:22):** rollback `~/.local/share/workflowlive-rollback-20261206-212247` (previous collector `7b69ef2d…`, state). New collector `7308088d…`; hooks and `wfl` unchanged (not rebuilt into place). The served `app.js` equals the repository's.
 - **Permanent rules (user, 2026-12-06):** prefer native information over inferred information; never duplicate authoritative project data; never introduce agent interference for observability; never confuse observed activity with verified progress; never add a visual element without identifiable user value.
 - **Implementation stopped.** Further changes only when actual usage justifies them. Status stays DEPLOYED — AWAITING LIVE-USE VERIFICATION until the user judges the page informative.
+
+### Closure of development (2026-12-06, user decision)
+
+- `3658143` pushed after an inspected privacy check. P14 development stopped; status stays DEPLOYED — AWAITING LIVE-USE VERIFICATION.
+- **Residual privacy risk:** truncating the turn summary to 139 characters limits exposure but does not guarantee confidentiality. Documented in README; no filtering subsystem.
+- **Operational acceptance:** record actual deficiencies observed in normal development, not speculative improvements. The stored counters stay; no collector refactor or further testing without a demonstrated need.

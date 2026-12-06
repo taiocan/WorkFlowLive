@@ -124,6 +124,8 @@ Data lives in `~/.local/share/workflowlive/` (override with `WFL_DATA_DIR`). The
 | Agent process id + start time | `wfl progress` command text (only the parsed labels and statuses) |
 | The same sanitized events in `spool.jsonl` until drained; loss counters with session ids | Anything else in the spool: it holds only contract events |
 
+**Residual risk (turn summary):** truncating to 139 characters limits exposure but does not guarantee confidentiality. If the agent's first paragraph contains something sensitive (a name, a secret, a path), that text is stored and shown. No content filter is applied; this is an accepted, documented risk.
+
 A task label is the agent's own short title for a step. If a label itself is sensitive, it is stored like any other label.
 
 **Bounds.**
